@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from wordflow.constants import NEW_WORD_STATUSES, STATUS_MASTERED, STATUS_UNTESTED
 from wordflow.db import connect, migrate
+from wordflow.sense_store import SenseStoreMixin
 from wordflow.srs import MemoryState, state_from_dict, state_to_dict
 from wordflow.timeutil import from_iso, now_local, today_str, to_iso
 
@@ -21,6 +23,24 @@ _SORTS = {
 }
 
 
+def _norm_pos(pos: str | None) -> str:
+    return (pos or "").strip().lower().rstrip(".")
+
+
+def _gloss_tokens(text: str | None) -> set[str]:
+    cleaned = re.sub(r"[（(][^）)]*[）)]", "", text or "")
+    parts = re.split(r"[；;，,、/\s]+", cleaned.strip())
+    return {p.strip().lower() for p in parts if p.strip()}
+
+
+def _format_sense_line(sense: dict) -> str:
+    pos = _norm_pos(sense.get("pos"))
+    gloss = (sense.get("gloss_zh") or "").strip()
+    if not gloss:
+        return ""
+    return f"{pos}. {gloss}" if pos else gloss
+
+
 def _plan_scope(document_id: int | None) -> tuple[str, tuple]:
     """统计计划内的词，包括在其他入口对这些词的作答。"""
     if document_id is None:
@@ -28,12 +48,17 @@ def _plan_scope(document_id: int | None) -> tuple[str, tuple]:
     return " AND word_id IN (SELECT word_id FROM word_occurrences WHERE document_id = ?)", (document_id,)
 
 
-class Store:
-    def __init__(self, path: Path):
+class Store(SenseStoreMixin):
+    def __init__(self, path: Path, *, allow_migrate: bool = True):
         self.path = Path(path)
-        self.conn = connect(self.path)
+        self.conn = connect(self.path, existing_only=not allow_migrate)
         self._tx_depth = 0
-        migrate(self.conn)
+        if allow_migrate:
+            migrate(self.conn)
+
+    @classmethod
+    def open_existing(cls, path: Path) -> Store:
+        return cls(path, allow_migrate=False)
 
     def close(self) -> None:
         self.conn.close()
@@ -158,15 +183,36 @@ class Store:
         return self._one("SELECT * FROM study_materials WHERE fingerprint = ?", (fingerprint,))
 
     def link_material(
-        self, document_id: int, fingerprint: str, source_path: str | None, material_kind: str, pack_path: str
+        self,
+        document_id: int,
+        fingerprint: str,
+        source_path: str | None,
+        material_kind: str,
+        pack_path: str,
+        *,
+        entry_kind: str = "",
+        segmentation: dict | None = None,
+        active_clip_version: str = "",
     ) -> None:
         with self._guard():
             self.conn.execute(
                 """
-                INSERT INTO study_materials(document_id, fingerprint, source_path, material_kind, pack_path)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO study_materials(
+                    document_id, fingerprint, source_path, material_kind, pack_path,
+                    entry_kind, segmentation_json, active_clip_version
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (document_id, fingerprint, source_path, material_kind, pack_path),
+                (
+                    document_id,
+                    fingerprint,
+                    source_path,
+                    material_kind,
+                    pack_path,
+                    entry_kind,
+                    json.dumps(segmentation or {}, ensure_ascii=False),
+                    active_clip_version,
+                ),
             )
 
     def update_material_source(self, document_id: int, source_path: str) -> None:
@@ -181,12 +227,163 @@ class Store:
             "SELECT * FROM documents WHERE study_plan = 1 ORDER BY updated_at DESC, id DESC"
         )
 
+    def is_study_plan(self, document_id: int) -> bool:
+        return self._one("SELECT id FROM documents WHERE id = ? AND study_plan = 1", (document_id,)) is not None
+
     def set_study_plan(self, document_id: int, enabled: bool = True) -> None:
         with self._guard():
             self.conn.execute(
                 "UPDATE documents SET study_plan = ?, updated_at = ? WHERE id = ?",
                 (1 if enabled else 0, to_iso(now_local()), document_id),
             )
+            if enabled:
+                self.sync_plan_to_new_words(document_id)
+
+    def _known_word_sql(self, word_col: str = "w.id") -> str:
+        parts = [
+            f"EXISTS (SELECT 1 FROM learning_states ks WHERE ks.word_id = {word_col} AND ks.status = 'mastered')",
+            f"""EXISTS (
+                SELECT 1 FROM learning_senses ls
+                JOIN ability_states a ON a.sense_id = ls.id
+                WHERE ls.word_id = {word_col} AND ls.archived = 0 AND a.verified = 1
+            )""",
+        ]
+        if self._has_manual_known_senses():
+            parts.append(
+                f"""EXISTS (
+                    SELECT 1 FROM learning_senses ls
+                    JOIN manual_known_senses mk ON mk.sense_id = ls.id
+                    WHERE ls.word_id = {word_col} AND ls.archived = 0
+                )"""
+            )
+        return "(" + " OR ".join(parts) + ")"
+
+    def _studying_word_sql(self, word_col: str = "w.id") -> str:
+        parts = [
+            f"EXISTS (SELECT 1 FROM learning_states st WHERE st.word_id = {word_col} AND st.status IN ('learning', 'reviewing'))",
+        ]
+        if self._has_studying_senses():
+            parts.append(
+                f"""EXISTS (
+                    SELECT 1 FROM learning_senses ls
+                    JOIN studying_senses ss ON ss.sense_id = ls.id
+                    WHERE ls.word_id = {word_col} AND ls.archived = 0
+                )"""
+            )
+        return "(" + " OR ".join(parts) + ")"
+
+    def sync_plan_to_new_words(self, document_id: int) -> dict:
+        """将学习计划中的所有单词与总熟词本、在学本比对，去掉已熟/在学词后写入生词本。"""
+        with self._guard():
+            self._ensure_new_word_book_table()
+            now = to_iso(now_local())
+            known_sql = self._known_word_sql("word_id")
+            studying_sql = self._studying_word_sql("word_id")
+            # 清理生词本中已进入总熟词本或在学本的词
+            removed = self.conn.execute(
+                f"DELETE FROM new_word_book WHERE {known_sql} OR {studying_sql}"
+            ).rowcount
+            # 将当前学习计划中不在总熟词本、也不在在学本的词写入生词本
+            known_occ = self._known_word_sql("o.word_id")
+            studying_occ = self._studying_word_sql("o.word_id")
+            added = self.conn.execute(
+                f"""
+                INSERT OR IGNORE INTO new_word_book(word_id, source_document_id, added_at)
+                SELECT DISTINCT o.word_id, ?, ?
+                FROM word_occurrences o
+                WHERE o.document_id = ?
+                  AND NOT {known_occ}
+                  AND NOT {studying_occ}
+                """,
+                (int(document_id), now, int(document_id)),
+            ).rowcount
+            return {"added": int(added or 0), "removed": int(removed or 0)}
+
+    def sync_all_study_plans_to_new_words(self) -> None:
+        """为所有已有学习计划同步生词本（兼容升级后的老库）。"""
+        with self._guard():
+            for plan in self.list_study_plans():
+                self.sync_plan_to_new_words(int(plan["id"]))
+
+    def _ensure_primary_learning_sense(self, word_id: int) -> str:
+        existing = self.learning_senses_of(word_id)
+        if existing:
+            return str(existing[0]["id"])
+        senses = self.senses_of(word_id)
+        first = senses[0] if senses else {}
+        created = self.create_learning_sense(
+            word_id,
+            pos=first.get("pos") or "",
+            usage_en=first.get("gloss_en") or "",
+            gloss_zh=first.get("gloss_zh") or "",
+            source="dictionary" if senses else "manual",
+        )
+        return str(created["id"])
+
+    def move_words_to_new_book(self, word_ids: list[int]) -> None:
+        """将选中单词移回「生词本」，同时从在学本与自认熟词本移除。"""
+        if not word_ids:
+            return
+        from wordflow.srs import apply_manual_status
+
+        now_dt = now_local()
+        now_iso = to_iso(now_dt)
+        with self._guard():
+            self._ensure_new_word_book_table()
+            has_studying = self._has_studying_senses()
+            has_manual = self._has_manual_known_senses()
+            for word_id in word_ids:
+                wid = int(word_id)
+                if has_studying:
+                    self.conn.execute(
+                        "DELETE FROM studying_senses WHERE sense_id IN (SELECT id FROM learning_senses WHERE word_id = ?)",
+                        (wid,),
+                    )
+                if has_manual:
+                    self.conn.execute(
+                        "DELETE FROM manual_known_senses WHERE sense_id IN (SELECT id FROM learning_senses WHERE word_id = ?)",
+                        (wid,),
+                    )
+                state = self.load_state(wid)
+                if state.status != STATUS_UNTESTED:
+                    state = apply_manual_status(state, STATUS_UNTESTED, now_dt)
+                    self.save_state(wid, state)
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO new_word_book(word_id, source_document_id, added_at) VALUES (?, NULL, ?)",
+                    (wid, now_iso),
+                )
+
+    def move_words_to_studying(self, word_ids: list[int], *, notes: str = "") -> None:
+        """将选中单词移入「在学本」（正在学习/巩固中），移出生词本且不进入熟词本。"""
+        if not word_ids:
+            return
+        from wordflow.srs import apply_manual_status
+
+        now_dt = now_local()
+        with self._guard():
+            for word_id in word_ids:
+                wid = int(word_id)
+                sense_id = self._ensure_primary_learning_sense(wid)
+                self.mark_senses_studying([sense_id], notes=notes, increment=True)
+                state = self.load_state(wid)
+                if state.status not in NEW_WORD_STATUSES:
+                    state = apply_manual_status(state, "learning", now_dt)
+                    self.save_state(wid, state)
+
+    def move_words_to_mastered(self, word_ids: list[int]) -> None:
+        """将选中单词移入「总熟词本」（自认熟词，不造假能力证据），并从生词本与在学本移除。"""
+        if not word_ids:
+            return
+        from wordflow.srs import apply_manual_status
+
+        now_dt = now_local()
+        with self._guard():
+            for word_id in word_ids:
+                wid = int(word_id)
+                sense_id = self._ensure_primary_learning_sense(wid)
+                self.mark_senses_known([sense_id])
+                state = apply_manual_status(self.load_state(wid), STATUS_MASTERED, now_dt)
+                self.save_state(wid, state)
 
     def list_documents(self, kind: str | None = None) -> list[dict]:
         if kind:
@@ -337,12 +534,16 @@ class Store:
     def _document_word_rows(self, document_id: int, limit: int | None) -> list[dict]:
         sql = """
             SELECT w.id, w.lemma, w.phonetic, s.status, s.mastery,
-                   SUM(o.frequency) AS frequency,
-                   (SELECT gloss_zh FROM senses se WHERE se.word_id = w.id
-                    ORDER BY se.is_primary DESC, se.sort_order, se.id LIMIT 1) AS gloss
+                   SUM(o.frequency) AS frequency, primary_sense.gloss_zh AS gloss,
+                   primary_sense.pos, primary_sense.gloss_en AS usage_en,
+                   (SELECT e.sentence FROM examples e WHERE e.word_id = w.id
+                    AND e.document_id = o.document_id ORDER BY e.id LIMIT 1) AS example
             FROM word_occurrences o
             JOIN words w ON w.id = o.word_id
             JOIN learning_states s ON s.word_id = w.id
+            LEFT JOIN senses primary_sense ON primary_sense.id = (
+                SELECT se.id FROM senses se WHERE se.word_id = w.id
+                ORDER BY se.is_primary DESC, se.sort_order, se.id LIMIT 1)
             WHERE o.document_id = ?
             GROUP BY w.id
             ORDER BY frequency DESC, w.lemma
@@ -351,7 +552,38 @@ class Store:
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
-        return self._all(sql, tuple(params))
+        rows = self._all(sql, tuple(params))
+        if not rows:
+            return rows
+        word_ids = [int(row["id"]) for row in rows]
+        senses_by_word: dict[int, list[dict]] = {}
+        for start in range(0, len(word_ids), 900):
+            chunk = word_ids[start : start + 900]
+            marks = ",".join("?" for _ in chunk)
+            for srow in self._all(
+                f"""
+                SELECT word_id, pos, gloss_zh, gloss_en
+                FROM senses
+                WHERE word_id IN ({marks})
+                ORDER BY word_id, is_primary DESC, sort_order, id
+                """,
+                tuple(chunk),
+            ):
+                senses_by_word.setdefault(int(srow["word_id"]), []).append(srow)
+        for row in rows:
+            slist = senses_by_word.get(int(row["id"]), [])
+            formatted = [line for line in (_format_sense_line(s) for s in slist) if line]
+            row["sense_count"] = len(slist)
+            row["senses_summary"] = " ｜ ".join(formatted[:4]) if formatted else (row.get("gloss") or "")
+            tooltip_lines = []
+            for s in slist:
+                line = _format_sense_line(s)
+                if not line:
+                    continue
+                gloss_en = (s.get("gloss_en") or "").strip()
+                tooltip_lines.append(f"{line}（{gloss_en}）" if gloss_en else line)
+            row["senses_tooltip"] = "\n".join(tooltip_lines) if tooltip_lines else (row.get("gloss") or "")
+        return rows
 
     def ensure_word(self, lemma: str, display: str, entry) -> int:
         with self._guard():
@@ -389,6 +621,161 @@ class Store:
             self._ensure_state(word_id)
             self._link_default_deck(word_id)
             return word_id
+
+    def refresh_dictionary_entry(self, word_id: int, entry) -> None:
+        """刷新词典字段；手工音标与手工释义分别受保护。"""
+        with self._guard():
+            word = self.get_word(word_id)
+            if word["phonetic_source"] != "manual" and word["phonetic"] != entry.phonetic:
+                self.update_phonetic(word_id, entry.phonetic, "dictionary")
+            if any(row["source"] == "manual" for row in self.senses_of(word_id)):
+                return
+            self.conn.execute("DELETE FROM senses WHERE word_id = ?", (word_id,))
+            self._insert_dictionary_senses(word_id, entry)
+
+    def apply_ai_word_optimization(
+        self,
+        word_id: int,
+        *,
+        phonetic: str = "",
+        senses: list[dict] | None = None,
+        max_senses: int = 5,
+    ) -> dict:
+        """安全写入 AI 词典优化结果：补全缺失音标、补充常见多义释义；绝不覆盖手工内容或删改 learning_senses UUID。"""
+        phonetic_updated = False
+        senses_added = 0
+        senses_enriched = 0
+        with self._guard():
+            word = self.get_word(word_id)
+            if not word:
+                return {"phonetic_updated": False, "senses_added": 0, "senses_enriched": 0}
+            clean_phonetic = (phonetic or "").strip()
+            if (
+                clean_phonetic
+                and word["phonetic_source"] != "manual"
+                and not (word.get("phonetic") or "").strip()
+            ):
+                self.update_phonetic(word_id, clean_phonetic, "ai")
+                phonetic_updated = True
+
+            existing = self.senses_of(word_id)
+            has_manual_sense = any(row["source"] == "manual" for row in existing)
+            ai_senses = list(senses or [])
+            if ai_senses and not has_manual_sense:
+                next_order = max((int(row.get("sort_order") or 0) for row in existing), default=-1) + 1
+                total_count = len(existing)
+                for candidate in ai_senses:
+                    gloss_zh = (candidate.get("gloss_zh") or "").strip()
+                    if not gloss_zh:
+                        continue
+                    pos = _norm_pos(candidate.get("pos"))
+                    gloss_en = (candidate.get("gloss_en") or "").strip() or None
+                    cand_tokens = _gloss_tokens(gloss_zh)
+                    matched_row = None
+                    for row in existing:
+                        row_pos = _norm_pos(row.get("pos"))
+                        row_tokens = _gloss_tokens(row.get("gloss_zh"))
+                        same_pos = (not pos) or (not row_pos) or (pos == row_pos)
+                        if same_pos and (
+                            gloss_zh == (row.get("gloss_zh") or "").strip()
+                            or (cand_tokens and row_tokens and bool(cand_tokens & row_tokens))
+                        ):
+                            matched_row = row
+                            break
+                    if matched_row is not None:
+                        if gloss_en and not (matched_row.get("gloss_en") or "").strip():
+                            self.conn.execute(
+                                "UPDATE senses SET gloss_en = ? WHERE id = ?",
+                                (gloss_en, matched_row["id"]),
+                            )
+                            matched_row["gloss_en"] = gloss_en
+                            senses_enriched += 1
+                        if pos and not _norm_pos(matched_row.get("pos")):
+                            self.conn.execute(
+                                "UPDATE senses SET pos = ? WHERE id = ?",
+                                (pos, matched_row["id"]),
+                            )
+                            matched_row["pos"] = pos
+                            senses_enriched += 1
+                        continue
+                    if total_count >= max_senses:
+                        break
+                    is_primary = 1 if total_count == 0 else 0
+                    cursor = self.conn.execute(
+                        """
+                        INSERT INTO senses(word_id, pos, gloss_zh, gloss_en, source, is_primary, sort_order)
+                        VALUES (?, ?, ?, ?, 'ai', ?, ?)
+                        """,
+                        (word_id, pos, gloss_zh, gloss_en, is_primary, next_order),
+                    )
+                    existing.append(
+                        {
+                            "id": int(cursor.lastrowid),
+                            "word_id": word_id,
+                            "pos": pos,
+                            "gloss_zh": gloss_zh,
+                            "gloss_en": gloss_en,
+                            "source": "ai",
+                            "is_primary": is_primary,
+                            "sort_order": next_order,
+                        }
+                    )
+                    next_order += 1
+                    total_count += 1
+                    senses_added += 1
+
+            # 仅就地补全未手工编辑且释义为空的 learning_senses 字段（保持 UUID 不变、零能力事件）
+            if ai_senses:
+                primary_ai = next((s for s in ai_senses if (s.get("gloss_zh") or "").strip()), None)
+                if primary_ai:
+                    now = to_iso(now_local())
+                    for ls in self.learning_senses_of(word_id):
+                        if ls.get("source") == "manual":
+                            continue
+                        new_gloss = (ls.get("gloss_zh") or "").strip() or (primary_ai.get("gloss_zh") or "").strip()
+                        new_pos = (ls.get("pos") or "").strip() or _norm_pos(primary_ai.get("pos"))
+                        new_usage = (ls.get("usage_en") or "").strip() or (primary_ai.get("gloss_en") or "").strip()
+                        if (
+                            new_gloss != (ls.get("gloss_zh") or "").strip()
+                            or new_pos != (ls.get("pos") or "").strip()
+                            or new_usage != (ls.get("usage_en") or "").strip()
+                        ):
+                            self.conn.execute(
+                                """
+                                UPDATE learning_senses
+                                SET pos = ?, usage_en = ?, gloss_zh = ?, updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (new_pos, new_usage, new_gloss, now, ls["id"]),
+                            )
+        return {
+            "phonetic_updated": phonetic_updated,
+            "senses_added": senses_added,
+            "senses_enriched": senses_enriched,
+        }
+
+    def plan_sense_book(self, document_id: int) -> dict:
+        book = super().plan_sense_book(document_id)
+        # 内置词单的分组行是位置索引；展示代表例句时仍保留原始 occurrence。
+        groups = [row for row in book["verified"] + book["to_learn"]
+                  if row["occurrences"][0]["segment_kind"] == "group"]
+        if groups:
+            examples = dict(self.conn.execute(
+                """SELECT DISTINCT ls.id, ls.representative_example FROM usage_occurrences o
+                   JOIN learning_senses ls ON ls.id = o.sense_id
+                   WHERE o.document_id = ? AND ls.source = 'builtin_basic850'
+                   AND ls.representative_example <> ''""", (document_id,)
+            ))
+            for row in groups:
+                if row["sense_id"] in examples:
+                    row["sample_sentence"] = examples[row["sense_id"]]
+                    row["sample_translation"] = ""
+        return book
+
+    def sense_occurrences_with_audio(self, sense_id: str, preferred_document_id: int | None = None) -> list[dict]:
+        rows = super().sense_occurrences_with_audio(sense_id, preferred_document_id)
+        # 分组词串既无录音也不是原句。让练习优先取真实语境，再回退到义项的代表例句。
+        return [row for row in rows if row["segment_kind"] != "group" or row["clip_id"] is not None]
 
     def _sense_count(self, word_id: int) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM senses WHERE word_id = ?", (word_id,)).fetchone()[0])
@@ -585,6 +972,13 @@ class Store:
                     word_id,
                 ),
             )
+            if state.status in (STATUS_MASTERED, *NEW_WORD_STATUSES) and self._has_new_word_book():
+                self.conn.execute("DELETE FROM new_word_book WHERE word_id = ?", (word_id,))
+            if state.status == STATUS_MASTERED and self._has_studying_senses():
+                self.conn.execute(
+                    "DELETE FROM studying_senses WHERE sense_id IN (SELECT id FROM learning_senses WHERE word_id = ?)",
+                    (word_id,),
+                )
 
     def add_ai_record(
         self,
@@ -690,13 +1084,37 @@ class Store:
 
     def delete_untouched_orphans(self) -> int:
         with self._guard():
+            extra_keeps: list[str] = []
+            if self._has_manual_known_senses():
+                extra_keeps.append(
+                    """AND id NOT IN (
+                        SELECT ls.word_id FROM learning_senses ls
+                        JOIN manual_known_senses mk ON mk.sense_id = ls.id
+                    )"""
+                )
+            if self._has_studying_senses():
+                extra_keeps.append(
+                    """AND id NOT IN (
+                        SELECT ls.word_id FROM learning_senses ls
+                        JOIN studying_senses ss ON ss.sense_id = ls.id
+                    )"""
+                )
+            if self._has_new_word_book():
+                extra_keeps.append("AND id NOT IN (SELECT word_id FROM new_word_book)")
+            keep_sql = "\n                  ".join(extra_keeps)
             cursor = self.conn.execute(
-                """
+                f"""
                 DELETE FROM words
                 WHERE id NOT IN (SELECT word_id FROM word_occurrences)
+                  AND id NOT IN (SELECT word_id FROM usage_occurrences)
                   AND id NOT IN (SELECT word_id FROM review_logs)
                   AND id NOT IN (SELECT word_id FROM session_items)
                   AND id NOT IN (SELECT word_id FROM senses WHERE source = 'manual')
+                  AND id NOT IN (
+                      SELECT ls.word_id FROM learning_senses ls
+                      JOIN ability_events ae ON ae.sense_id = ls.id
+                  )
+                  {keep_sql}
                   AND id IN (
                       SELECT word_id FROM learning_states
                       WHERE status = 'untested' AND IFNULL(notes, '') = ''
@@ -772,6 +1190,196 @@ class Store:
             """,
             [*params, limit, offset],
         )
+        return rows, total
+
+    def list_new_words(
+        self,
+        *,
+        query: str = "",
+        document_id: int | None = None,
+        deck_id: int | None = None,
+        sort: str = "alpha",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        """查询「生词本」：来自学习计划（已扣除总熟词本与在学本）及手动放入生词本的词。只读安全。"""
+        has_book = self._has_new_word_book()
+        where = [
+            f"NOT {self._known_word_sql('w.id')}",
+            f"NOT {self._studying_word_sql('w.id')}",
+        ]
+        params: list = []
+        if document_id:
+            where.append("w.id IN (SELECT word_id FROM word_occurrences WHERE document_id = ?)")
+            params.append(int(document_id))
+            if has_book:
+                where.append(
+                    "(w.id IN (SELECT word_id FROM new_word_book) OR w.id IN (SELECT word_id FROM word_occurrences WHERE document_id = ?))"
+                )
+                params.append(int(document_id))
+        else:
+            if has_book:
+                where.append(
+                    """(
+                        w.id IN (SELECT word_id FROM new_word_book WHERE source_document_id IS NULL)
+                        OR (
+                            w.id IN (SELECT word_id FROM new_word_book)
+                            AND w.id IN (
+                                SELECT o.word_id FROM word_occurrences o
+                                JOIN documents d ON d.id = o.document_id
+                                WHERE d.study_plan = 1
+                            )
+                        )
+                        OR w.id IN (
+                            SELECT o.word_id FROM word_occurrences o
+                            JOIN documents d ON d.id = o.document_id
+                            WHERE d.study_plan = 1
+                        )
+                    )"""
+                )
+            else:
+                where.append(
+                    """w.id IN (
+                        SELECT o.word_id FROM word_occurrences o
+                        JOIN documents d ON d.id = o.document_id
+                        WHERE d.study_plan = 1
+                    )"""
+                )
+        if deck_id:
+            where.append("w.id IN (SELECT word_id FROM deck_words WHERE deck_id = ?)")
+            params.append(int(deck_id))
+        if query.strip():
+            like = f"%{query.strip()}%"
+            where.append(
+                """(
+                    w.lemma LIKE ? OR w.display LIKE ?
+                    OR EXISTS (SELECT 1 FROM senses se WHERE se.word_id = w.id AND se.gloss_zh LIKE ?)
+                )"""
+            )
+            params.extend([like, like, like])
+        clause = " AND ".join(where)
+        order = _SORTS.get(sort, _SORTS["alpha"])
+        total = int(
+            self.conn.execute(
+                f"SELECT COUNT(*) FROM words w JOIN learning_states s ON s.word_id = w.id WHERE {clause}",
+                params,
+            ).fetchone()[0]
+        )
+        rows = self._all(
+            f"""
+            SELECT w.id, w.lemma, w.display, w.phonetic, w.phonetic_source,
+                   s.status, s.mastery, s.wrong_count, s.next_review_at, s.updated_at,
+                   (SELECT gloss_zh FROM senses se WHERE se.word_id = w.id
+                    ORDER BY se.is_primary DESC, se.sort_order, se.id LIMIT 1) AS gloss,
+                   (SELECT COALESCE(SUM(frequency), 0) FROM word_occurrences o WHERE o.word_id = w.id) AS freq
+            FROM words w
+            JOIN learning_states s ON s.word_id = w.id
+            WHERE {clause}
+            ORDER BY {order}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, int(limit), int(offset)],
+        )
+        for row in rows:
+            row["book_badge"] = "生词"
+        return rows, total
+
+    def list_studying_words(
+        self,
+        *,
+        query: str = "",
+        document_id: int | None = None,
+        deck_id: int | None = None,
+        sort: str = "time",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict], int]:
+        """查询「在学本」：AI 对话练过或在桌面端正在学习巩固中的词（不含已晋升总熟词本的词）。只读安全。"""
+        has_studying = self._has_studying_senses()
+        if has_studying:
+            membership = """(
+                s.status IN ('learning', 'reviewing')
+                OR EXISTS (
+                    SELECT 1 FROM learning_senses ls
+                    JOIN studying_senses ss ON ss.sense_id = ls.id
+                    WHERE ls.word_id = w.id AND ls.archived = 0
+                )
+            )"""
+            practice_sql = """COALESCE((
+                SELECT MAX(ss.practice_count) FROM learning_senses ls
+                JOIN studying_senses ss ON ss.sense_id = ls.id
+                WHERE ls.word_id = w.id AND ls.archived = 0
+            ), 0)"""
+            last_practiced_sql = """(
+                SELECT MAX(ss.last_practiced_at) FROM learning_senses ls
+                JOIN studying_senses ss ON ss.sense_id = ls.id
+                WHERE ls.word_id = w.id AND ls.archived = 0
+            )"""
+        else:
+            membership = "s.status IN ('learning', 'reviewing')"
+            practice_sql = "0"
+            last_practiced_sql = "NULL"
+
+        where = [membership, "s.status != 'mastered'"]
+        if self._has_manual_known_senses():
+            where.append(
+                """NOT EXISTS (
+                    SELECT 1 FROM learning_senses ls
+                    JOIN manual_known_senses mk ON mk.sense_id = ls.id
+                    WHERE ls.word_id = w.id AND ls.archived = 0
+                )"""
+            )
+        params: list = []
+        if document_id:
+            where.append("w.id IN (SELECT word_id FROM word_occurrences WHERE document_id = ?)")
+            params.append(int(document_id))
+        if deck_id:
+            where.append("w.id IN (SELECT word_id FROM deck_words WHERE deck_id = ?)")
+            params.append(int(deck_id))
+        if query.strip():
+            like = f"%{query.strip()}%"
+            where.append(
+                """(
+                    w.lemma LIKE ? OR w.display LIKE ?
+                    OR EXISTS (SELECT 1 FROM senses se WHERE se.word_id = w.id AND se.gloss_zh LIKE ?)
+                )"""
+            )
+            params.extend([like, like, like])
+        clause = " AND ".join(where)
+        order = (
+            "COALESCE(last_practiced_at, s.updated_at) DESC, w.lemma COLLATE NOCASE ASC"
+            if sort == "time"
+            else _SORTS.get(sort, _SORTS["alpha"])
+        )
+        total = int(
+            self.conn.execute(
+                f"SELECT COUNT(*) FROM words w JOIN learning_states s ON s.word_id = w.id WHERE {clause}",
+                params,
+            ).fetchone()[0]
+        )
+        rows = self._all(
+            f"""
+            SELECT w.id, w.lemma, w.display, w.phonetic, w.phonetic_source,
+                   s.status, s.mastery, s.wrong_count, s.next_review_at, s.updated_at,
+                   {practice_sql} AS practice_count,
+                   {last_practiced_sql} AS last_practiced_at,
+                   (SELECT gloss_zh FROM senses se WHERE se.word_id = w.id
+                    ORDER BY se.is_primary DESC, se.sort_order, se.id LIMIT 1) AS gloss,
+                   (SELECT COALESCE(SUM(frequency), 0) FROM word_occurrences o WHERE o.word_id = w.id) AS freq
+            FROM words w
+            JOIN learning_states s ON s.word_id = w.id
+            WHERE {clause}
+            ORDER BY {order}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, int(limit), int(offset)],
+        )
+        for row in rows:
+            pc = int(row.get("practice_count") or 0)
+            if pc > 0:
+                row["book_badge"] = f"在学×{pc}"
+            else:
+                row["book_badge"] = "巩固中"
         return rows, total
 
     def pick_word_ids(
@@ -866,14 +1474,21 @@ class Store:
                 self.conn.execute(
                     """
                     INSERT INTO session_items(
-                        session_id, word_id, sense_id, position, prompt_pos, correct_gloss,
-                        options_json, example
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        session_id, word_id, sense_id, learning_sense_id, occurrence_id,
+                        ability, audio_path, audio_source, translation,
+                        position, prompt_pos, correct_gloss, options_json, example
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         session_id,
                         item["word_id"],
                         item.get("sense_id"),
+                        item.get("learning_sense_id"),
+                        item.get("occurrence_id"),
+                        item.get("ability") or "",
+                        item.get("audio_path"),
+                        item.get("audio_source") or "none",
+                        item.get("translation") or "",
                         position,
                         item.get("pos") or "",
                         item.get("correct") or "",
@@ -886,7 +1501,17 @@ class Store:
     def get_session(self, session_id: int) -> dict | None:
         return self._one("SELECT * FROM study_sessions WHERE id = ?", (session_id,))
 
-    def get_active_session(self, kind: str) -> dict | None:
+    def get_active_session(self, kind: str | tuple[str, ...]) -> dict | None:
+        if isinstance(kind, (tuple, list)):
+            marks = ",".join("?" for _ in kind)
+            return self._one(
+                f"""
+                SELECT * FROM study_sessions
+                WHERE kind IN ({marks}) AND status = 'active'
+                ORDER BY id DESC LIMIT 1
+                """,
+                tuple(kind),
+            )
         return self._one(
             """
             SELECT * FROM study_sessions

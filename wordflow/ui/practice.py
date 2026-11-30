@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
-    QFormLayout,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -18,8 +21,9 @@ from PySide6.QtWidgets import (
 
 from wordflow.jobs import start_session
 from wordflow.study import StudyService
-from wordflow.ui.common import card, fill_study_plan_combo, page_header, tell
+from wordflow.ui.common import card, fill_study_plan_combo, page_header, section_title, tell
 from wordflow.ui.study_widget import StudyWidget
+from wordflow.ui.widgets import ActionTile
 from wordflow.ui.workers import CallWorker
 
 
@@ -54,69 +58,185 @@ class PracticePage(QWidget):
 
     def _build_setup(self) -> None:
         layout = QVBoxLayout(self.setup)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(14)
+
+        # 继续上次横幅（仅在存在未完成会话时显示）
+        self.resume_card = QFrame()
+        self.resume_card.setObjectName("softPanel")
+        r_row = QHBoxLayout(self.resume_card)
+        r_row.setContentsMargins(16, 12, 16, 12)
+        r_row.setSpacing(10)
         self.resume_label = QLabel()
-        self.resume_label.setObjectName("banner")
         self.resume_label.setWordWrap(True)
-        self.resume_label.hide()
-        layout.addWidget(self.resume_label)
-        resume_row = QHBoxLayout()
         self.resume_button = QPushButton("继续上次")
         self.resume_button.setObjectName("primary")
         self.resume_button.clicked.connect(self._resume)
         self.abandon_button = QPushButton("放弃上次")
+        self.abandon_button.setObjectName("ghostButton")
         self.abandon_button.clicked.connect(self._abandon)
-        resume_row.addWidget(self.resume_button)
-        resume_row.addWidget(self.abandon_button)
-        resume_row.addStretch(1)
-        self.resume_button.hide()
-        self.abandon_button.hide()
-        layout.addLayout(resume_row)
-        panel, panel_layout = card()
+        r_row.addWidget(self.resume_label, 1)
+        r_row.addWidget(self.resume_button)
+        r_row.addWidget(self.abandon_button)
+        self.resume_card.hide()
+        layout.addWidget(self.resume_card)
+
+        # 顶部范围与状态主卡片
+        scope_card, scope_box = card()
+        scope_box.setContentsMargins(20, 16, 20, 16)
+        scope_box.setSpacing(10)
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(12)
+        scope_lbl = QLabel("当前范围")
+        scope_lbl.setObjectName("sectionTitle")
+        self.document = QComboBox()
+        self.document.setMinimumContentsLength(10)
+        self.document.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.deck = QComboBox()
+        self.deck.setMinimumContentsLength(8)
+        self.deck.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        scope_row.addWidget(scope_lbl)
+        scope_row.addWidget(self.document, 1)
+        scope_row.addWidget(self.deck)
+        scope_box.addLayout(scope_row)
+
         self.due_label = QLabel()
         self.due_label.setWordWrap(True)
-        panel_layout.addWidget(self.due_label)
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        self.due_label.setObjectName("muted")
+        scope_box.addWidget(self.due_label)
+        layout.addWidget(scope_card)
+
+        # 隐藏但保持同步的 mode combo（兼容所有调用与测试）
         self.mode = QComboBox()
-        self.mode.addItem("单词卡片", "card")
-        self.mode.addItem("四选一", "quiz")
-        self.mode.addItem("拼写", "spell")
-        self.mode.addItem("语境填空", "cloze")
-        self.mode.addItem("听音选义", "listen")
+        self._mode_specs = (
+            ("card", "单词卡片", "看词回想，按掌握度自评", "read", "#2563EB", "#EFF6FF"),
+            ("quiz", "四选一", "快速匹配最贴合的中文释义", "read", "#059669", "#ECFDF5"),
+            ("spell", "拼写默写", "看释义与音标拼出英文", "text", "#D97706", "#FFFBEB"),
+            ("cloze", "语境填空", "在真实原句里还原目标词", "text", "#4F46E5", "#EEF2FF"),
+            ("verify_read", "看拼写验证", "词义级：写入拼写能力账本", "read", "#047857", "#ECFDF5"),
+            ("verify_listen", "盲听验证", "先听原声或朗读，不看原文", "listen", "#1D4ED8", "#EFF6FF"),
+            ("listen", "听音选义", "听发音快速辨义", "listen", "#0284C7", "#F0F9FF"),
+        )
+        for key, label, _desc, _icon, _fg, _bg in self._mode_specs:
+            self.mode.addItem(label, key)
+        self.mode.hide()
+
+        self._mode_tiles: dict[str, ActionTile] = {}
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        self.mode_card, mode_box = card()
+        mode_box.setContentsMargins(20, 16, 20, 16)
+        mode_box.setSpacing(12)
+        mode_box.addWidget(section_title("选择练习方式"))
+        self._mode_grid = QGridLayout()
+        self._mode_grid.setSpacing(10)
+        self._mode_tile_list: list[ActionTile] = []
+        for idx, (key, label, desc, icon_kind, fg, bg) in enumerate(self._mode_specs):
+            tile = ActionTile(label, desc, icon_kind=icon_kind, accent_fg=fg, accent_bg=bg, checkable=True)
+            tile.clicked.connect(lambda _c=False, k=key: self._pick_mode(k))
+            self._mode_group.addButton(tile)
+            self._mode_tiles[key] = tile
+            self._mode_tile_list.append(tile)
+        self._mode_cols = 0
+        self._relayout_modes(4)
+        mode_box.addLayout(self._mode_grid)
+        self.mode.currentIndexChanged.connect(self._sync_mode_tiles)
+        self.mode_card.setVisible(self.kind != "placement")
+        layout.addWidget(self.mode_card)
+
+        # 底部题量胶囊与开始栏
+        launch_card, launch_box = card()
+        launch_box.setContentsMargins(20, 16, 20, 16)
+        launch_box.setSpacing(12)
+
+        count_row = QHBoxLayout()
+        count_row.setSpacing(8)
+        count_lbl = QLabel("本次题量")
+        count_lbl.setObjectName("sectionTitle")
+        count_row.addWidget(count_lbl)
+        self._count_pills: dict[int, QPushButton] = {}
+        self._count_group = QButtonGroup(self)
+        self._count_group.setExclusive(False)
+        for preset in (10, 20, 30, 50):
+            chip = QPushButton(f"{preset}")
+            chip.setObjectName("pillChip")
+            chip.setCheckable(True)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.clicked.connect(lambda _c=False, n=preset: self.count.setValue(n))
+            self._count_pills[preset] = chip
+            count_row.addWidget(chip)
         self.count = QSpinBox()
         self.count.setRange(1, 200)
-        self.document = QComboBox()
-        self.deck = QComboBox()
-        for combo in (self.document, self.deck):
-            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(10)
+        self.count.setSuffix(" 词")
+        self.count.setMaximumWidth(104)
+        self.count.valueChanged.connect(self._sync_count_pills)
+        count_row.addWidget(self.count)
+        count_row.addStretch(1)
+        launch_box.addLayout(count_row)
+
         self.pending = QCheckBox("包含待确认的词")
         self.pending.setChecked(True)
         self.mistakes = QCheckBox("只复习错题")
-        if self.kind != "placement":
-            form.addRow("方式", self.mode)
-        form.addRow("数量", self.count)
-        form.addRow("学习计划", self.document)
-        form.addRow("词库", self.deck)
-        panel_layout.addLayout(form)
+        options_row = QHBoxLayout()
+        options_row.setSpacing(12)
         if self.kind == "placement":
-            panel_layout.addWidget(self.pending)
+            options_row.addWidget(self.pending)
         if self.kind == "review":
-            panel_layout.addWidget(self.mistakes)
-        self.start_button = QPushButton("开始")
+            options_row.addWidget(self.mistakes)
+        options_row.addStretch(1)
+
+        cta_text = {"review": "开始复习", "learn": "开始新学", "placement": "开始摸底测试"}[self.kind]
+        self.start_button = QPushButton(cta_text)
         self.start_button.setObjectName("primary")
+        self.start_button.setMinimumWidth(124)
+        self.start_button.setMinimumHeight(40)
+        self.start_button.setCursor(Qt.PointingHandCursor)
         self.start_button.clicked.connect(self._start)
-        start_row = QHBoxLayout()
-        start_row.addWidget(self.start_button)
-        start_row.addStretch(1)
-        panel_layout.addLayout(start_row)
+        options_row.addWidget(self.start_button)
+        launch_box.addLayout(options_row)
+
         self.note = QLabel()
         self.note.setObjectName("muted")
         self.note.setWordWrap(True)
-        panel_layout.addWidget(self.note)
-        layout.addWidget(panel)
+        launch_box.addWidget(self.note)
+        layout.addWidget(launch_card)
         layout.addStretch(1)
-        self.mode.setVisible(self.kind != "placement")
+
+    def _relayout_modes(self, cols: int) -> None:
+        if cols == self._mode_cols:
+            return
+        self._mode_cols = cols
+        while self._mode_grid.count():
+            self._mode_grid.takeAt(0)
+        for c in range(4):
+            self._mode_grid.setColumnStretch(c, 1 if c < cols else 0)
+            self._mode_grid.setColumnMinimumWidth(c, 0)
+        for idx, tile in enumerate(self._mode_tile_list):
+            self._mode_grid.addWidget(tile, idx // cols, idx % cols)
+        self._mode_grid.invalidate()
+        self.mode_card.updateGeometry()
+        self.setup.updateGeometry()
+        self.updateGeometry()
+        self.adjustSize()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        win_w = self.window().width() if self.window() else self.width()
+        self._relayout_modes(4 if win_w >= 1120 else (2 if win_w >= 900 else 1))
+
+    def _pick_mode(self, key: str) -> None:
+        idx = self.mode.findData(key)
+        if idx >= 0:
+            self.mode.setCurrentIndex(idx)
+
+    def _sync_mode_tiles(self) -> None:
+        key = self.mode.currentData()
+        if key in self._mode_tiles:
+            self._mode_tiles[key].setChecked(True)
+
+    def _sync_count_pills(self, value: int) -> None:
+        for preset, chip in self._count_pills.items():
+            chip.setChecked(preset == value)
 
     def _build_report(self) -> None:
         layout = QVBoxLayout(self.report)
@@ -144,6 +264,8 @@ class PracticePage(QWidget):
         self._report_session_id: int | None = None
 
     def on_show(self) -> None:
+        win_w = self.window().width() if self.window() else self.width()
+        self._relayout_modes(4 if win_w >= 1120 else (2 if win_w >= 900 else 1))
         if self.study_widget is not None:
             return
         self._fill_filters()
@@ -171,6 +293,8 @@ class PracticePage(QWidget):
         index = self.mode.findData(saved)
         if index >= 0:
             self.mode.setCurrentIndex(index)
+        self._sync_mode_tiles()
+        self._sync_count_pills(self.count.value())
 
     def focus_document(self, document_id: int, limit: int | None = None) -> None:
         self.study_widget = None
@@ -192,6 +316,25 @@ class PracticePage(QWidget):
         self.preset_ids = list(word_ids)
         self._start()
 
+    def start_ability(self, ability: str, document_id: int | None = None) -> None:
+        self.study_widget = None
+        self.stack.setCurrentWidget(self.setup)
+        self._fill_filters()
+        if document_id is not None:
+            index = self.document.findData(document_id)
+            if index < 0:
+                document = self.ctx.store.get_document(document_id)
+                if document:
+                    self.document.addItem(document["title"], document["id"])
+                    index = self.document.findData(document_id)
+            if index >= 0:
+                self.document.setCurrentIndex(index)
+        mode_key = "verify_read" if ability == "read" else "verify_listen"
+        m_idx = self.mode.findData(mode_key)
+        if m_idx >= 0:
+            self.mode.setCurrentIndex(m_idx)
+        self._start()
+
     def select_plan(self, plan_id: int | None) -> None:
         if self.study_widget and self.study_widget.session["document_id"] != plan_id:
             self.study_widget.sentence_player.stop()
@@ -207,10 +350,13 @@ class PracticePage(QWidget):
         self.deck.blockSignals(True)
         self.deck.clear()
         self.deck.addItem("全部词库", None)
-        for deck in self.ctx.store.list_decks():
+        decks = self.ctx.store.list_decks()
+        custom_decks = [d for d in decks if not d.get("is_default")]
+        for deck in decks:
             self.deck.addItem(deck["name"], deck["id"])
         self._restore(self.deck, current_deck)
         self.deck.blockSignals(False)
+        self.deck.setVisible(bool(custom_decks))
 
     def _restore(self, combo: QComboBox, value) -> None:
         index = combo.findData(value)
@@ -218,11 +364,12 @@ class PracticePage(QWidget):
             combo.setCurrentIndex(index)
 
     def _show_resume(self) -> None:
-        active = self.ctx.store.get_active_session(self.kind)
+        kinds: str | tuple[str, ...] = (
+            (self.kind, "verify_read", "verify_listen") if self.kind in {"learn", "review"} else self.kind
+        )
+        active = self.ctx.store.get_active_session(kinds)
         visible = active is not None
-        self.resume_label.setVisible(visible)
-        self.resume_button.setVisible(visible)
-        self.abandon_button.setVisible(visible)
+        self.resume_card.setVisible(visible)
         self._active_id = active["id"] if active else None
         if active:
             self.resume_label.setText("有一份还没做完的练习，可以继续，也可以放弃后重新开始。已回答的题目已经保存。")
@@ -245,12 +392,20 @@ class PracticePage(QWidget):
         deck_id = self.deck.currentData()
         preset = self.preset_ids
         self.preset_ids = None
+        session_kind = self.kind
         if self.kind == "placement":
             payload = {
                 "limit": limit,
                 "document_id": document_id,
                 "deck_id": deck_id,
                 "include_pending": self.pending.isChecked(),
+            }
+        elif mode in {"verify_read", "verify_listen"} and not preset:
+            session_kind = mode
+            payload = {
+                "limit": limit,
+                "document_id": document_id,
+                "due_only": self.kind == "review" and self.mistakes.isChecked(),
             }
         elif self.kind == "learn":
             payload = {
@@ -275,7 +430,9 @@ class PracticePage(QWidget):
         self.note.setText("正在准备题目…")
 
         def job(_worker):
-            return start_session(self.ctx.db_path, self.ctx.dict_path, self.kind, payload)
+            return start_session(
+                self.ctx.db_path, self.ctx.dict_path, session_kind, payload, data_dir=self.ctx.data_dir
+            )
 
         self.worker = CallWorker(job, self)
         self.worker.succeeded.connect(self._started)

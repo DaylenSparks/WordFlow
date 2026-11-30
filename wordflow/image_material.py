@@ -10,11 +10,34 @@ from PIL import Image, ImageOps
 
 from wordflow.ai import AIError
 from wordflow.ocr import recognize_image
+from wordflow.sense_matcher import looks_like_real_sentence
 from wordflow.talk_clips import TalkError, _run, ffmpeg_exe, media_duration
 from wordflow.tts import SpeechService
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
 _OCR_TILE_SIZE = 3000
+_ENG_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
+
+
+def classify_ocr_lines(text: str) -> list[dict]:
+    """区分截图中的真实句子语境与裸词/横排词表；无语境词条一律标为 ocr_word，导入时强制进待确认。"""
+    segments: list[dict] = []
+    for raw in (text or "").splitlines():
+        line = " ".join(raw.split())
+        if not line or not _ENG_WORD.search(line):
+            continue
+        kind = "sentence" if looks_like_real_sentence(line) else "ocr_word"
+        segments.append(
+            {
+                "seq": len(segments),
+                "text": line,
+                "translation": "",
+                "segment_kind": kind,
+                "audio_source": "none",
+                "clip_id": None,
+            }
+        )
+    return segments
 
 
 def _save_text(path: Path, text: str) -> None:
@@ -156,7 +179,15 @@ def enrich_image(
                 break
             for target in batch:
                 if target in generated:
-                    rows.append({"id": f"{next_id:03d}", **generated[target], "duration": None})
+                    rows.append(
+                        {
+                            "id": f"{next_id:03d}",
+                            **generated[target],
+                            "duration": None,
+                            "segment_kind": "practice_example",
+                            "audio_source": "tts",
+                        }
+                    )
                     next_id += 1
                     covered.add(target)
             _save_examples(index, rows)

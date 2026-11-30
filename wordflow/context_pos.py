@@ -1,4 +1,4 @@
-"""根据例句里这个词前后的词，判断它在这句中的词性。只在已有词典义项里选择。"""
+"""根据例句里目标词所在位置前后的词，判断它在该处的词性。"""
 
 from __future__ import annotations
 
@@ -18,17 +18,39 @@ _MODAL = frozenset("will would can could may might must shall should do does did
 _POS_ALIAS = {"interj": "int", "i": "int"}
 
 
+def guess_pos_at(sentence: str, char_start: int, char_end: int) -> str | None:
+    """按字符位置定位目标词并判断该处的词性，支持同句多次出现同一拼写。"""
+    text = sentence or ""
+    matches = list(_TOKEN.finditer(text))
+    if not matches:
+        return None
+    index = None
+    for i, match in enumerate(matches):
+        if match.start() <= char_start < match.end() or (match.start() == char_start and match.end() == char_end):
+            index = i
+            break
+    if index is None:
+        return None
+    return _guess_at_token_index(text, matches, index)
+
+
 def guess_pos(sentence: str, forms: list[str]) -> str | None:
-    tokens = _TOKEN.findall(sentence or "")
-    if not tokens:
+    text = sentence or ""
+    matches = list(_TOKEN.finditer(text))
+    if not matches:
         return None
     wanted = {form.strip().lower() for form in forms if form and form.strip()}
     if not wanted:
         return None
-    lowered = [token.lower() for token in tokens]
-    index = next((i for i, token in enumerate(lowered) if token in wanted), None)
+    index = next((i for i, m in enumerate(matches) if m.group(0).lower() in wanted), None)
     if index is None:
         return None
+    return _guess_at_token_index(text, matches, index)
+
+
+def _guess_at_token_index(sentence: str, matches: list[re.Match], index: int) -> str | None:
+    tokens = [m.group(0) for m in matches]
+    lowered = [token.lower() for token in tokens]
     previous = lowered[index - 1] if index else ""
     following = lowered[index + 1] if index + 1 < len(lowered) else ""
     if index == 0 and re.match(rf"^\s*{re.escape(tokens[0])}\s*,", sentence or "", re.IGNORECASE):

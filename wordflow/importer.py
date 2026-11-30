@@ -8,8 +8,10 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
-from wordflow.extract import ExtractOptions, extract_words
+from wordflow.constants import MATCH_NEEDS_CONFIRMATION
+from wordflow.extract import ExtractOptions, _sentences, clean_text, extract_occurrences, extract_words
 from wordflow.parsers import parse_path
+from wordflow.sense_matcher import batch_ai_disambiguate, has_usable_context, match_occurrence
 from wordflow.timeutil import now_local, to_iso
 
 SUPPORTED = {".txt", ".md", ".markdown", ".docx", ".pdf"}
@@ -228,6 +230,138 @@ class Importer:
             warning="",
         )
 
+    def ensure_document_occurrences(
+        self,
+        document_id: int,
+        *,
+        segments: list[dict] | None = None,
+        ai_client=None,
+    ) -> int:
+        """为 v6 升级后的旧计划按正文回填 material_segments 与 usage_occurrences，绝不伪造任何能力事件。"""
+        if self.store.document_segments(document_id):
+            return 0
+        doc = self.store.get_document(document_id)
+        if not doc or not (doc.get("content") or "").strip():
+            return 0
+        text = doc["content"]
+        if segments is None:
+            mat = self.store.get_material(document_id)
+            if mat and mat.get("material_kind") == "image":
+                from wordflow.image_material import classify_ocr_lines
+                segment_rows = classify_ocr_lines(text)
+            else:
+                segment_rows = [
+                    {
+                        "seq": idx,
+                        "text": sentence,
+                        "translation": "",
+                        "segment_kind": "sentence",
+                        "audio_source": "none",
+                        "clip_id": None,
+                    }
+                    for idx, sentence in enumerate(_sentences(clean_text(text)))
+                ]
+        else:
+            segment_rows = [dict(row, seq=int(row.get("seq", idx))) for idx, row in enumerate(segments)]
+        if not segment_rows:
+            return 0
+        occ_list, words, _total = extract_occurrences([r["text"] for r in segment_rows], self.options, self.dictionary)
+        with self.store.tx():
+            lemma_to_word_id: dict[str, int] = {}
+            for item in words:
+                entry = self.dictionary.lookup(item.lemma) if self.dictionary else None
+                lemma_to_word_id[item.lemma] = self.store.ensure_word(item.lemma, item.lemma, entry)
+            occ_payloads = self._build_occurrence_payloads(occ_list, segment_rows, lemma_to_word_id, ai_client=ai_client)
+            self.store.replace_document_segments(document_id, segment_rows, occ_payloads, content_version=1)
+        return len(occ_payloads)
+
+    def _build_occurrence_payloads(
+        self,
+        occ_list,
+        segment_rows: list[dict],
+        lemma_to_word_id: dict[str, int],
+        *,
+        ai_client=None,
+    ) -> list[dict]:
+        decisions = []
+        ambiguous_batch: list[dict] = []
+        for idx, occ in enumerate(occ_list):
+            word_id = lemma_to_word_id.get(occ.lemma)
+            if not word_id:
+                decisions.append(None)
+                continue
+            seg_meta = segment_rows[occ.segment_index]
+            seg_kind = seg_meta.get("segment_kind") or "sentence"
+            decision = match_occurrence(
+                self.store,
+                self.dictionary,
+                word_id=word_id,
+                lemma=occ.lemma,
+                surface=occ.surface,
+                sentence=occ.sentence,
+                char_start=occ.char_start,
+                char_end=occ.char_end,
+                segment_kind=seg_kind,
+            )
+            decisions.append(decision)
+            if (
+                ai_client is not None
+                and decision.match_status == MATCH_NEEDS_CONFIRMATION
+                and has_usable_context(occ.sentence, segment_kind=seg_kind)
+            ):
+                ambiguous_batch.append(
+                    {
+                        "index": idx,
+                        "word_id": word_id,
+                        "lemma": occ.lemma,
+                        "surface": occ.surface,
+                        "sentence": occ.sentence,
+                        "existing_senses": self.store.learning_senses_of(word_id),
+                    }
+                )
+        if ai_client is not None and ambiguous_batch:
+            for start in range(0, len(ambiguous_batch), 15):
+                ai_map = batch_ai_disambiguate(ai_client, ambiguous_batch[start : start + 15])
+                for item in ambiguous_batch[start : start + 15]:
+                    ai_dec = ai_map.get(item["index"])
+                    if not ai_dec:
+                        continue
+                    occ = occ_list[item["index"]]
+                    seg_meta = segment_rows[occ.segment_index]
+                    decisions[item["index"]] = match_occurrence(
+                        self.store,
+                        self.dictionary,
+                        word_id=item["word_id"],
+                        lemma=occ.lemma,
+                        surface=occ.surface,
+                        sentence=occ.sentence,
+                        char_start=occ.char_start,
+                        char_end=occ.char_end,
+                        segment_kind=seg_meta.get("segment_kind") or "sentence",
+                        ai_decision=ai_dec,
+                    )
+
+        payloads: list[dict] = []
+        for occ, decision in zip(occ_list, decisions):
+            if decision is None:
+                continue
+            word_id = lemma_to_word_id[occ.lemma]
+            seg_meta = segment_rows[occ.segment_index]
+            payloads.append(
+                {
+                    "segment_seq": seg_meta["seq"],
+                    "word_id": word_id,
+                    "sense_id": decision.sense_id,
+                    "surface": occ.surface,
+                    "char_start": occ.char_start,
+                    "char_end": occ.char_end,
+                    "match_status": decision.match_status,
+                    "match_source": decision.match_source,
+                    "match_evidence": decision.match_evidence,
+                }
+            )
+        return payloads
+
     def import_material(
         self,
         title: str,
@@ -236,6 +370,12 @@ class Importer:
         source_path: Path | str | None,
         material_kind: str,
         pack_path: Path | str,
+        *,
+        entry_kind: str = "",
+        segmentation: dict | None = None,
+        active_clip_version: str = "",
+        segments: list[dict] | None = None,
+        ai_client=None,
     ) -> ImportResult:
         """将已提取的原始英文和素材包作为一份学习计划发布。"""
         relative_pack = PureWindowsPath(pack_path)
@@ -253,6 +393,15 @@ class Importer:
                     self.store.set_study_plan(document_id, True)
                 if source and source != existing["source_path"]:
                     self.store.update_material_source(document_id, source)
+                if active_clip_version and active_clip_version != existing.get("active_clip_version"):
+                    self.store.update_material_config(
+                        document_id,
+                        entry_kind=entry_kind or None,
+                        segmentation=segmentation,
+                        active_clip_version=active_clip_version,
+                    )
+                if not self.store.document_segments(document_id):
+                    self.ensure_document_occurrences(document_id, segments=segments, ai_client=ai_client)
                 return ImportResult(
                     "skipped", "已打开已有学习计划", path=source or "", document_id=document_id,
                     unique_words=document["unique_count"], total_tokens=document["word_count"], duplicate=True,
@@ -264,11 +413,25 @@ class Importer:
                 title=title.strip() or _title_from_text(text), text=text, kind="material",
                 path=None, key=None, tags=None, fingerprint=None, size=None, mtime=None,
                 existing=None, warning="", require_words=material_kind in {"image", "screenshot"},
+                segments=segments, ai_client=ai_client,
             )
             result.path = source or ""
             if result.document_id is None:
                 return result
-            self.store.link_material(result.document_id, fingerprint, source, material_kind, relative_pack.as_posix())
+            self.store.link_material(
+                result.document_id,
+                fingerprint,
+                source,
+                material_kind,
+                relative_pack.as_posix(),
+            )
+            if entry_kind or segmentation or active_clip_version:
+                self.store.update_material_config(
+                    result.document_id,
+                    entry_kind=entry_kind or None,
+                    segmentation=segmentation,
+                    active_clip_version=active_clip_version or None,
+                )
             self.store.set_study_plan(result.document_id)
             return result
 
@@ -287,8 +450,32 @@ class Importer:
         existing: dict | None,
         warning: str,
         require_words: bool = False,
+        segments: list[dict] | None = None,
+        ai_client=None,
     ) -> ImportResult:
-        words, total_tokens = extract_words(text, self.options, self.dictionary)
+        if segments is None:
+            cleaned_sentences = _sentences(clean_text(text))
+            segment_rows = [
+                {
+                    "seq": idx,
+                    "text": sentence,
+                    "translation": "",
+                    "segment_kind": "sentence",
+                    "audio_source": "none",
+                    "clip_id": None,
+                }
+                for idx, sentence in enumerate(cleaned_sentences)
+            ]
+        else:
+            segment_rows = [dict(row, seq=int(row.get("seq", idx))) for idx, row in enumerate(segments)]
+
+        if segment_rows:
+            occ_list, words, total_tokens = extract_occurrences(
+                [row["text"] for row in segment_rows], self.options, self.dictionary
+            )
+        else:
+            occ_list = []
+            words, total_tokens = extract_words(text, self.options, self.dictionary)
         if require_words and not words:
             return ImportResult("failed", "未提取到适合学习的英文单词")
         now = to_iso(now_local())
@@ -313,13 +500,24 @@ class Importer:
                 }
             )
             self.store.clear_document_links(document_id)
+            lemma_to_word_id: dict[str, int] = {}
             for item in words:
                 entry = self.dictionary.lookup(item.lemma) if self.dictionary else None
                 word_id = self.store.ensure_word(item.lemma, item.lemma, entry)
+                lemma_to_word_id[item.lemma] = word_id
                 for surface, frequency in item.surfaces.items():
                     self.store.add_occurrence(word_id, document_id, surface, frequency)
                 if item.example:
                     self.store.add_example(word_id, document_id, item.example)
+
+            if segment_rows:
+                occ_payloads = self._build_occurrence_payloads(
+                    occ_list, segment_rows, lemma_to_word_id, ai_client=ai_client
+                )
+                next_ver = self.store.latest_content_version(document_id) + 1 if existing else 1
+                self.store.replace_document_segments(document_id, segment_rows, occ_payloads, content_version=next_ver)
+            if existing and int(existing.get("study_plan") or 0):
+                self.store.sync_plan_to_new_words(document_id)
         status = "updated" if existing else "imported"
         message = warning or ("已更新来源" if existing else "已导入")
         if not words:

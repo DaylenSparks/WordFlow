@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,16 @@ import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from wordflow.constants import (
+    MP3_GRANULARITY_GROUP,
+    MP3_GRANULARITY_SENTENCE,
+    MP3_GRANULARITY_SHORT,
+)
 from wordflow.paths import is_frozen
+
+CLIP_ALGO_VERSION = "v2"
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".mov", ".webm"})
+AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac"})
 
 _ABBREVIATIONS = (
     "Mr",
@@ -71,6 +81,39 @@ class Span:
 
 
 @dataclass(frozen=True)
+class SegmentationConfig:
+    granularity: str = MP3_GRANULARITY_SENTENCE
+    pause_gap: float = 0.75
+    min_words: int = 3
+    min_seconds: float = 4.0
+    group_max_seconds: float = 14.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def preset(cls, granularity: str) -> "SegmentationConfig":
+        if granularity == MP3_GRANULARITY_SHORT:
+            return cls(granularity=MP3_GRANULARITY_SHORT, pause_gap=0.65, min_words=0, min_seconds=0.0, group_max_seconds=8.0)
+        if granularity == MP3_GRANULARITY_GROUP:
+            return cls(granularity=MP3_GRANULARITY_GROUP, pause_gap=1.4, min_words=4, min_seconds=6.5, group_max_seconds=14.0)
+        return cls(granularity=MP3_GRANULARITY_SENTENCE, pause_gap=1.0, min_words=3, min_seconds=4.0, group_max_seconds=12.0)
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> "SegmentationConfig":
+        if not isinstance(data, dict) or not data:
+            return cls.preset(MP3_GRANULARITY_SENTENCE)
+        base = cls.preset(str(data.get("granularity") or MP3_GRANULARITY_SENTENCE))
+        return cls(
+            granularity=base.granularity,
+            pause_gap=float(data.get("pause_gap", base.pause_gap)),
+            min_words=int(data.get("min_words", base.min_words)),
+            min_seconds=float(data.get("min_seconds", base.min_seconds)),
+            group_max_seconds=float(data.get("group_max_seconds", base.group_max_seconds)),
+        )
+
+
+@dataclass(frozen=True)
 class TalkResult:
     folder: Path
     clips: int
@@ -81,6 +124,8 @@ class TalkResult:
     warning: str = ""
     full_text: str = ""
     pending_translations: int = 0
+    clip_version: str = ""
+    clip_dir: Path | None = None
 
 
 @dataclass
@@ -131,9 +176,205 @@ def build_talk(
     return prepare_material_talk(source, folder, model_size, model_dir, client, progress, cancelled, title=folder.name)
 
 
+def clip_version_id(transcript_signature: str, config: SegmentationConfig) -> str:
+    raw = json.dumps(
+        {"sig": transcript_signature, "cfg": config.to_dict(), "algo": CLIP_ALGO_VERSION},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _transcript_signature(segments: list[Segment], words: list[TimedWord]) -> str:
+    payload = json.dumps(
+        {
+            "s": [(s.text, round(s.start, 3), round(s.end, 3)) for s in segments],
+            "w": [(w.text, round(w.start, 3), round(w.end, 3)) for w in words],
+        },
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _split_by_pause(words: list[TimedWord], pause_gap: float, margin: float = 0.08) -> list[Span]:
+    if not words:
+        return []
+    chunks: list[list[TimedWord]] = []
+    current: list[TimedWord] = []
+    for word in words:
+        if current and (word.start - current[-1].end) >= pause_gap:
+            chunks.append(current)
+            current = []
+        current.append(word)
+    if current:
+        chunks.append(current)
+    raw_spans = [
+        Span(chunk[0].start, chunk[-1].end, " ".join(w.text for w in chunk).strip(), "pause-split")
+        for chunk in chunks
+        if any(w.text.strip() for w in chunk)
+    ]
+    padded = []
+    for idx, span in enumerate(raw_spans):
+        left = (raw_spans[idx - 1].end + span.start) / 2 if idx else 0.0
+        right = (span.end + raw_spans[idx + 1].start) / 2 if idx + 1 < len(raw_spans) else span.end + margin
+        padded.append(Span(max(left, span.start - margin), min(right, span.end + margin), span.text, span.note))
+    return padded
+
+
+def _group_adjacent_spans(spans: list[Span], *, min_seconds: float, max_seconds: float) -> tuple[list[Span], int]:
+    if len(spans) <= 1:
+        return list(spans), 0
+    grouped: list[Span] = []
+    buf = spans[0]
+    for nxt in spans[1:]:
+        combined_duration = max(0.0, nxt.end - buf.start)
+        if buf.duration < min_seconds and combined_duration <= max_seconds:
+            buf = Span(buf.start, nxt.end, f"{buf.text} {nxt.text}".strip(), _note(buf.note, nxt.note, "group"))
+        else:
+            grouped.append(buf)
+            buf = nxt
+    grouped.append(buf)
+    return grouped, len(spans) - len(grouped)
+
+
+def segment_spans(segments: list[Segment], words: list[TimedWord], config: SegmentationConfig) -> tuple[list[Span], int]:
+    """按用户选定粒度切分时间轴，只在可对齐的真实时间边界裁切。"""
+    paragraphs = paragraph_groups(segments)
+    timeline = _clip_timeline(segments, words)
+    base_spans = align_sentences(split_sentences(" ".join(paragraphs)), timeline)
+    if not base_spans:
+        return [], 0
+    if config.granularity == MP3_GRANULARITY_SHORT:
+        # 优先保留独立短句；若某单句偏长且内部存在清晰停顿，再按真实词级停顿细切
+        short_spans: list[Span] = []
+        for span in base_spans:
+            if span.duration >= 6.0 and words:
+                inner = [w for w in words if w.start >= span.start - 0.05 and w.end <= span.end + 0.05]
+                sub = _split_by_pause(inner, config.pause_gap) if inner else []
+                if len(sub) > 1:
+                    short_spans.extend(sub)
+                    continue
+            short_spans.append(span)
+        return short_spans, 0
+    if config.granularity == MP3_GRANULARITY_GROUP:
+        merged, removed1 = merge_short_spans(base_spans, word_limit=config.min_words, second_limit=config.min_seconds)
+        grouped, removed2 = _group_adjacent_spans(
+            merged, min_seconds=config.min_seconds, max_seconds=config.group_max_seconds
+        )
+        return grouped, removed1 + removed2
+    return merge_short_spans(base_spans, word_limit=config.min_words, second_limit=config.min_seconds)
+
+
+def preview_segmentation(folder: Path, config: SegmentationConfig) -> list[Span]:
+    """在不改写现役片段的前提下预览新切句粒度。"""
+    timeline_path = Path(folder) / "output" / "word_timeline.json"
+    if not timeline_path.is_file():
+        raise TalkError("缺少原始时间轴缓存，无法预览切句。请先重新导入或补齐原文件。")
+    saved = json.loads(timeline_path.read_text(encoding="utf-8"))
+    segments = [Segment(**row) for row in saved["segments"]]
+    words = [TimedWord(**row) for row in saved["words"]]
+    spans, _merged = segment_spans(segments, words, config)
+    return spans
+
+
+def resegment_material_talk(
+    folder: Path,
+    config: SegmentationConfig,
+    *,
+    source: Path | None = None,
+    client=None,
+    progress=None,
+    cancelled=None,
+) -> TalkResult:
+    """基于缓存的时间轴和原声重切 MP3 对话，写入新版本目录校验通过后再原子切换活动版本。"""
+    folder = Path(folder)
+    report = progress or (lambda _msg: None)
+    stop = cancelled or (lambda: False)
+    _check_stop(stop)
+    audio_dir = folder / "output"
+    timeline_path = audio_dir / "word_timeline.json"
+    if not timeline_path.is_file():
+        raise TalkError("这份材料没有时间轴缓存，需要重新关联原文件后才能调整切句粒度。")
+    saved = json.loads(timeline_path.read_text(encoding="utf-8"))
+    segments = [Segment(**row) for row in saved["segments"]]
+    words = [TimedWord(**row) for row in saved["words"]]
+    paragraphs = paragraph_groups(segments)
+    spans, removed = segment_spans(segments, words, config)
+    if not spans:
+        raise TalkError("按当前切句粒度未切出可用片段。")
+    sig = _transcript_signature(segments, words)
+    version = clip_version_id(sig, config)
+    version_dir = folder / "clip_sets" / version
+    wav = folder / "talk.wav"
+    if not _has_audio(wav):
+        if source is not None and Path(source).is_file():
+            _ensure_wav(Path(source), wav, report)
+        else:
+            raise TalkError("找不到原声缓存或原文件，无法按新粒度裁切。请重新选择原文件。")
+    _check_stop(stop)
+    report(f"正在按新粒度生成 {len(spans)} 段原声片段（版本 {version[:8]}）。")
+    export_mp3s(wav, spans, version_dir, stop, reuse=False)
+    _check_stop(stop)
+    if not all(_has_audio(version_dir / f"{n:03d}.mp3") for n in range(1, len(spans) + 1)):
+        raise TalkError("新版本原声片段校验未通过，已保留原有可播放版本。")
+
+    # 尝试复用已有精确同句译文，未命中的标记待补充
+    prior_map: dict[str, str] = {}
+    if (audio_dir / "material_talk.json").is_file():
+        old = _TalkMaterial.read(folder)
+        for sp, tr in zip(old.spans, old.translations):
+            if tr and tr != "待补充":
+                prior_map[sp.text.strip()] = tr
+    translations = [prior_map.get(sp.text.strip(), "待补充") for sp in spans]
+    title = old.title if (audio_dir / "material_talk.json").is_file() else folder.name
+    material = _TalkMaterial(title, paragraphs, spans, translations, removed)
+
+    warning = ""
+    try:
+        if client is not None:
+            translate_spans(client, material.spans, report, stop, material.translations)
+    except _TranslationError as exc:
+        warning = f"中文译文未补齐。{exc}"
+
+    pending = material.translations.count("待补充")
+    rows = _build_clip_rows(material.spans, material.translations)
+    _write_json(version_dir / "index.json", rows)
+    _write_text(version_dir / "index.md", _build_index_md(material.spans))
+    # 全部校验完成后一次性原子切换活动版本指针，避免中途取消导致音文错配
+    _write_json(
+        folder / "active_clip_set.json",
+        {
+            "version": version,
+            "clip_dir": f"clip_sets/{version}",
+            "config": config.to_dict(),
+            "clip_count": len(spans),
+        },
+    )
+    material.save(folder)
+    export_note = write_pack(
+        folder, material.title, material.paragraphs, material.spans, material.translations, not pending, write_clips_index=False
+    )
+    warning = " ".join(filter(None, [warning, export_note]))
+    full_text = "\n\n".join(material.paragraphs)
+    return TalkResult(
+        folder=folder,
+        clips=len(material.spans),
+        english_words=len(full_text.split()),
+        chinese_chars=count_chinese(material.translations),
+        merged=material.merged,
+        translated=not pending,
+        warning=warning,
+        full_text=full_text,
+        pending_translations=pending,
+        clip_version=version,
+        clip_dir=version_dir,
+    )
+
+
 def prepare_material_talk(
     source: Path, folder: Path, model_size: str, model_dir: Path,
     client=None, progress=None, cancelled=None, *, title: str = "",
+    segmentation: SegmentationConfig | None = None,
 ) -> TalkResult:
     """在该来源专属的目录继续处理，保留已完成的识别、原声片段和译文。"""
     source, folder = Path(source), Path(folder)
@@ -148,7 +389,10 @@ def prepare_material_talk(
             raise TalkError("请选择本机上的英语视频或音频文件。")
         _write_text(folder / "source.txt", str(source.resolve()))
     wav = folder / "talk.wav"
-    if (audio_dir / "material_talk.json").is_file():
+    config = segmentation or SegmentationConfig.preset(MP3_GRANULARITY_SENTENCE)
+    use_versioned = segmentation is not None
+    clip_version = ""
+    if (audio_dir / "material_talk.json").is_file() and not use_versioned:
         material = _TalkMaterial.read(folder)
     else:
         timeline = audio_dir / "word_timeline.json"
@@ -163,11 +407,13 @@ def prepare_material_talk(
             segments, words = transcribe_wav(wav, model_size, Path(model_dir), report, stop)
             _write_json(timeline, {"words": [asdict(word) for word in words], "segments": [asdict(s) for s in segments]})
         paragraphs = paragraph_groups(segments)
-        spans = align_sentences(split_sentences(" ".join(paragraphs)), _clip_timeline(segments, words))
+        spans, removed = segment_spans(segments, words, config)
         if not spans:
             raise TalkError("没有从这段音视频里识别出英文。")
-        merged, removed = merge_short_spans(spans)
-        material = _TalkMaterial(title or source.stem, paragraphs, merged, ["待补充"] * len(merged), removed)
+        material = _TalkMaterial(title or source.stem, paragraphs, spans, ["待补充"] * len(spans), removed)
+        if use_versioned:
+            clip_version = clip_version_id(_transcript_signature(segments, words), config)
+            clip_dir = folder / "clip_sets" / clip_version
         material.save(folder)
     _check_stop(stop)
     missing = sum(not _has_audio(clip_dir / f"{n:03d}.mp3") for n in range(1, len(material.spans) + 1))
@@ -176,7 +422,20 @@ def prepare_material_talk(
         report(f"正在从原声补齐 {missing} 段 MP3。")
         export_mp3s(wav, material.spans, clip_dir, stop, reuse=True)
     _check_stop(stop)
-    return _finish_material(folder, material, client, report, stop)
+    if use_versioned and clip_version:
+        rows = _build_clip_rows(material.spans, material.translations)
+        _write_json(clip_dir / "index.json", rows)
+        _write_text(clip_dir / "index.md", _build_index_md(material.spans))
+        _write_json(
+            folder / "active_clip_set.json",
+            {
+                "version": clip_version,
+                "clip_dir": f"clip_sets/{clip_version}",
+                "config": config.to_dict(),
+                "clip_count": len(material.spans),
+            },
+        )
+    return _finish_material(folder, material, client, report, stop, clip_version=clip_version, clip_dir=clip_dir)
 
 
 def _has_audio(path: Path) -> bool:
@@ -195,16 +454,40 @@ def _ensure_wav(source: Path, wav: Path, progress) -> None:
 
 
 def enrich_material_talk(folder: Path, client, progress=None, cancelled=None) -> TalkResult:
-    """只补译缺少中文的句子，可在原文件已移动时使用。"""
+    """只补译缺少中文的句子，可在原文件已移动时使用，并同步写入当前活动切片目录。"""
     folder = Path(folder)
     if not (folder / "output" / "material_talk.json").is_file():
         raise TalkError("尚未完成音视频识别，请先继续导入这份材料。")
-    return _finish_material(folder, _TalkMaterial.read(folder), client, progress or (lambda _: None), cancelled or (lambda: False))
+    clip_version = ""
+    clip_dir: Path | None = None
+    pointer = folder / "active_clip_set.json"
+    if pointer.is_file():
+        try:
+            info = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(info, dict) and isinstance(info.get("clip_dir"), str):
+                candidate = folder / info["clip_dir"]
+                if candidate.is_dir():
+                    clip_dir = candidate
+                    clip_version = str(info.get("version") or "")
+        except (OSError, ValueError):
+            pass
+    return _finish_material(
+        folder,
+        _TalkMaterial.read(folder),
+        client,
+        progress or (lambda _: None),
+        cancelled or (lambda: False),
+        clip_version=clip_version,
+        clip_dir=clip_dir,
+    )
 
 
-def _finish_material(folder: Path, material: _TalkMaterial, client, report, stop) -> TalkResult:
+def _finish_material(
+    folder: Path, material: _TalkMaterial, client, report, stop, *, clip_version: str = "", clip_dir: Path | None = None
+) -> TalkResult:
     warning = ""
     _check_stop(stop)
+    target_clip_dir = clip_dir or (folder / "sentences_by_sentence")
     try:
         if client is not None:
             translate_spans(client, material.spans, report, stop, material.translations, lambda: material.save(folder))
@@ -212,7 +495,15 @@ def _finish_material(folder: Path, material: _TalkMaterial, client, report, stop
         warning = f"中文译文未补齐。{exc}"
     finally:
         pending = material.translations.count("待补充")
-        export_note = write_pack(folder, material.title, material.paragraphs, material.spans, material.translations, not pending)
+        export_note = write_pack(
+            folder,
+            material.title,
+            material.paragraphs,
+            material.spans,
+            material.translations,
+            not pending,
+            clips_dir=target_clip_dir,
+        )
         warning = " ".join(filter(None, [warning, export_note]))
     _check_stop(stop)
     if pending and client is not None:
@@ -232,6 +523,8 @@ def _finish_material(folder: Path, material: _TalkMaterial, client, report, stop
         warning=warning,
         full_text=full_text,
         pending_translations=pending,
+        clip_version=clip_version,
+        clip_dir=target_clip_dir,
     )
 
 
@@ -398,26 +691,8 @@ def parse_translations(text: str, offset: int, count: int) -> list[str]:
     return [found.get(offset + index + 1, "待补充") for index in range(count)]
 
 
-def write_pack(
-    folder: Path,
-    title: str,
-    paragraphs: list[str],
-    spans: list[Span],
-    translations: list[str],
-    translated: bool,
-) -> str:
-    output = folder / "output"
-    clips = folder / "sentences_by_sentence"
-    output.mkdir(parents=True, exist_ok=True)
-    clips.mkdir(parents=True, exist_ok=True)
-    english = _english_document(title, paragraphs)
-    bilingual = _bilingual_document(title, spans, translations, translated)
-    notes = [
-        _write_transcript(output / "ted_english.md", title, english),
-        _write_transcript(output / "ted_bilingual.md", title, bilingual),
-    ]
+def _build_clip_rows(spans: list[Span], translations: list[str]) -> list[dict]:
     rows = []
-    index_lines = ["| 序号 | 开始 | 结束 | 时长 | 英文 | 备注 |", "| --- | --- | --- | --- | --- | --- |"]
     for index, span in enumerate(spans, start=1):
         number = f"{index:03d}"
         rows.append(
@@ -431,13 +706,47 @@ def write_pack(
                 "text": span.text,
                 "translation": translations[index - 1] if index <= len(translations) else "待补充",
                 "note": span.note,
+                "audio_source": "original",
+                "segment_kind": "sentence",
             }
         )
+    return rows
+
+
+def _build_index_md(spans: list[Span]) -> str:
+    index_lines = ["| 序号 | 开始 | 结束 | 时长 | 英文 | 备注 |", "| --- | --- | --- | --- | --- | --- |"]
+    for index, span in enumerate(spans, start=1):
+        number = f"{index:03d}"
         index_lines.append(
             f"| {number} | {span.start:.2f} | {span.end:.2f} | {span.duration:.2f} | {span.text.replace('|', '/')} | {span.note} |"
         )
-    _write_json(clips / "index.json", rows)
-    _write_text(clips / "index.md", "\n".join(index_lines) + "\n")
+    return "\n".join(index_lines) + "\n"
+
+
+def write_pack(
+    folder: Path,
+    title: str,
+    paragraphs: list[str],
+    spans: list[Span],
+    translations: list[str],
+    translated: bool,
+    *,
+    clips_dir: Path | None = None,
+    write_clips_index: bool = True,
+) -> str:
+    output = folder / "output"
+    clips = clips_dir or (folder / "sentences_by_sentence")
+    output.mkdir(parents=True, exist_ok=True)
+    clips.mkdir(parents=True, exist_ok=True)
+    english = _english_document(title, paragraphs)
+    bilingual = _bilingual_document(title, spans, translations, translated)
+    notes = [
+        _write_transcript(output / "ted_english.md", title, english),
+        _write_transcript(output / "ted_bilingual.md", title, bilingual),
+    ]
+    if write_clips_index:
+        _write_json(clips / "index.json", _build_clip_rows(spans, translations))
+        _write_text(clips / "index.md", _build_index_md(spans))
     return " ".join(filter(None, notes))
 
 
@@ -694,7 +1003,7 @@ def _compare(left: float, right: float) -> bool | None:
 
 
 def _note(left: str, right: str, stage: str) -> str:
-    label = "merged-short" if stage == "words" else "merged-lt4s"
+    label = {"words": "merged-short", "time": "merged-lt4s", "group": "grouped"}.get(stage, stage)
     seen: list[str] = []
     for note in (left, right, label):
         for part in note.split("; "):

@@ -131,7 +131,8 @@ def test_bind_private_page_and_reopen_offline_with_cached_record(open_desktop, t
     monkeypatch.setattr("wordflow.ui.coach_records.QInputDialog.getText", lambda *args, **kwargs: (next(dialogs), True))
     transport.call.return_value = snapshot(page_id, ["# 2026-11-19", record])
     with open_desktop() as (app, window, ctx):
-        coach = window.pages["home"].coach
+        window.go("coach")
+        coach = window.pages["coach"]
         app.processEvents()
         assert not coach.sync_button.isEnabled()
         transport.call.assert_not_called()
@@ -147,7 +148,7 @@ def test_bind_private_page_and_reopen_offline_with_cached_record(open_desktop, t
     transport.call.reset_mock()
     transport.call.side_effect = PageTransportError("网络未连接")
     with open_desktop() as (app, window, _ctx):
-        coach = window.pages["home"].coach
+        coach = window.pages["coach"]
         assert record in coach.records.toPlainText()
         wait_for(app, lambda: "网络未连接" in coach.status.text() and coach.sync_worker is None)
         assert transport.call.call_args.args[1]["page_id"] == page_id
@@ -160,7 +161,7 @@ def test_startup_reads_new_lesson_and_reader_sends_selected_words(open_desktop, 
     initial = snapshot(page_id, records)
     transport.call.return_value = initial
     with open_desktop(page_id) as (app, window, ctx):
-        coach = window.pages["home"].coach
+        coach = window.pages["coach"]
         wait_for(app, lambda: records[1] in coach.records.toPlainText() and coach.sync_worker is None)
         doc = Importer(ctx.store, ctx.dictionary, ExtractOptions()).import_article("Getting home", "Take the bus home. Walk to work.")
         window.open_reader(doc.document_id)

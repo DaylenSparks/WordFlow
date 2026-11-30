@@ -19,6 +19,9 @@ class AIError(Exception):
     pass
 
 
+AI_CONNECT_ERROR_MESSAGE = "大模型连接失败，请检查您的网关和密钥"
+
+
 @dataclass(frozen=True)
 class Provider:
     name: str
@@ -143,6 +146,15 @@ def configured_client(settings) -> AIClient:
     if provider != "custom" and not client.api_key:
         raise AIError(f"请填写{PROVIDERS[provider].name}的 API Key。")
     return client
+
+
+def has_configured_api_key(settings) -> bool:
+    """检查当前所选模型是否已完整配置服务地址、模型与非空 API Key。"""
+    try:
+        client = configured_client(settings)
+    except AIError:
+        return False
+    return bool(client.api_key.strip())
 
 
 def client_from_settings(settings) -> AIClient:

@@ -240,10 +240,11 @@ def test_selected_files_import_without_a_folder(tmp_path: Path):
     store.close()
 
 
-def test_import_page_lists_every_detected_word(tmp_path: Path):
-    import os
+def test_import_page_previews_unplanned_documents_and_links_to_plan_words(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
 
-    os.environ["WORDFLOW_DATA"] = str(tmp_path / "data")
+    monkeypatch.setenv("WORDFLOW_DATA", str(tmp_path / "data"))
     from PySide6.QtWidgets import QApplication
 
     from wordflow.context import AppContext
@@ -258,15 +259,28 @@ def test_import_page_lists_every_detected_word(tmp_path: Path):
     (root / "story.txt").write_text("The apple is running across the bank.\n", encoding="utf-8")
     (root / "more.txt").write_text("Music and science.\n", encoding="utf-8")
     report = Importer(ctx.store, ctx.dictionary, ExtractOptions()).scan(root, "direct")
-    page = ImportPage(ctx, None)
+    navigator = SimpleNamespace(open_plan_words=Mock())
+    page = ImportPage(ctx, navigator)
     page._done(report)
     found = []
     for index in range(page.doc_picker.count()):
         page.doc_picker.setCurrentIndex(index)
+        assert page.word_view.isHidden() and not page.word_model.rows
+        assert not page.preview.isChecked() and not page.preview.isHidden()
+        page.preview.click()
+        assert not page.word_view.isHidden()
         found.append({row["lemma"] for row in page.word_model.rows})
     assert page.doc_picker.count() == 2
     assert any({"apple", "run", "bank"} <= item for item in found)
     assert any({"music", "science"} <= item for item in found)
+    plan_id = page.doc_picker.currentData()
+    monkeypatch.setattr("wordflow.ui.import_page.tell", lambda *args: None)
+    page.plan_button.click()
+    assert ctx.store.is_study_plan(plan_id)
+    assert page.preview.isHidden() and page.word_view.isHidden()
+    assert not page.word_model.rows and not page.plan_words.isHidden()
+    page.plan_words.click()
+    navigator.open_plan_words.assert_called_once_with(plan_id)
     ctx.close()
 
 
@@ -316,8 +330,11 @@ def test_study_plan_scopes_review_and_word_books(tmp_path: Path):
     assert page.plan.currentText() == "句子精听"
     assert "句子精听" in page.progress_label.text()
     assert "已掌握" in page.progress_label.text()
-    assert any(row["lemma"] == "apple" for row in page.model.rows)
-    assert all(row["lemma"] != "music" for row in page.model.rows)
+    page.words.click()
+    plan_words = window.pages["plan_words"]
+    assert plan_words.plan.currentData() == first.document_id
+    assert any(row["lemma"] == "apple" for row in plan_words.model.rows)
+    assert all(row["lemma"] != "music" for row in plan_words.model.rows)
     window.go("learning")
     learning = window.pages["learning"]
     learning.document.setCurrentIndex(learning.document.findData(first.document_id))

@@ -142,15 +142,22 @@ class SettingsPage(QWidget):
         open_row.addStretch(1)
         data_layout.addLayout(open_row)
         self.decks = QListWidget()
-        self.decks.setMinimumHeight(96)
-        data_layout.addWidget(self.decks)
+        self.decks.setMinimumHeight(80)
+        self.decks.setMaximumHeight(120)
+        self._decks_panel = QWidget()
+        dp_layout = QVBoxLayout(self._decks_panel)
+        dp_layout.setContentsMargins(0, 6, 0, 0)
+        dp_layout.setSpacing(6)
+        dp_layout.addWidget(QLabel("自定义词库"))
+        dp_layout.addWidget(self.decks)
         deck_row = QHBoxLayout()
         for label, slot in (("新建词库", self._add_deck), ("删除所选词库", self._delete_deck)):
             button = QPushButton(label)
             button.clicked.connect(slot)
             deck_row.addWidget(button)
         deck_row.addStretch(1)
-        data_layout.addLayout(deck_row)
+        dp_layout.addLayout(deck_row)
+        data_layout.addWidget(self._decks_panel)
         data_actions = QGridLayout()
         for index, (label, slot) in enumerate((
             ("导出 CSV", self._export_csv),
@@ -213,9 +220,12 @@ class SettingsPage(QWidget):
         self.data_path.setCursorPosition(0)
         self.data_path.setToolTip(str(self.ctx.db_path))
         self.decks.clear()
-        for deck in self.ctx.store.list_decks():
+        decks = self.ctx.store.list_decks()
+        custom_decks = [d for d in decks if not d.get("is_default")]
+        for deck in decks:
             suffix = "（默认）" if deck["is_default"] else ""
             self.decks.addItem(f"{deck['id']}|{deck['name']}{suffix}")
+        self._decks_panel.setVisible(bool(custom_decks))
 
     def _set_combo(self, combo: QComboBox, value: str) -> None:
         index = combo.findData(value)

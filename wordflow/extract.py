@@ -85,6 +85,16 @@ class ExtractedWord:
         return max(self.surfaces.items(), key=lambda item: (item[1], -len(item[0])))[0]
 
 
+@dataclass(frozen=True)
+class ExtractedOccurrence:
+    lemma: str
+    surface: str
+    segment_index: int
+    char_start: int
+    char_end: int
+    sentence: str
+
+
 def load_stopwords(path: Path | None) -> set[str]:
     words = set(DEFAULT_STOPWORDS)
     if path and path.is_file():
@@ -219,6 +229,119 @@ def extract_words(text: str, options: ExtractOptions, lexicon) -> tuple[list[Ext
         )
     extracted.sort(key=lambda item: (-item.frequency, item.lemma))
     return extracted, raw_total
+
+
+def extract_occurrences(
+    segments: list[str],
+    options: ExtractOptions,
+    lexicon,
+) -> tuple[list[ExtractedOccurrence], list[ExtractedWord], int]:
+    """保留每次出现在原句中的精确字符区间，同时派生聚合词频，支持同句多义定位。"""
+    stopwords = load_stopwords(options.stopwords_path) if options.filter_stopwords else set()
+    raw_total = 0
+    total_alpha = 0
+    mid_caps = 0
+    raw_items: list[tuple[int, int, int, str, bool]] = []
+    grouped: dict[str, dict] = {}
+
+    for seg_index, raw_seg in enumerate(segments):
+        seg = raw_seg or ""
+        for match in _TOKEN.finditer(seg):
+            token = match.group(0)
+            sentence_start = _sentence_start(seg, match.start())
+            if "-" in token and not lexicon.has_entry(token):
+                cursor = match.start()
+                for part in token.split("-"):
+                    if part:
+                        p_start = seg.find(part, cursor)
+                        p_end = p_start + len(part)
+                        cursor = p_end
+                        pieces = [(part, p_start, p_end)]
+                    else:
+                        pieces = []
+                    for piece, start, end in pieces:
+                        if len(piece) >= 2 and piece.isalpha():
+                            raw_total += 1
+                        if piece.isalpha():
+                            total_alpha += 1
+                            if len(piece) > 1 and piece[0].isupper() and piece[1:].islower() and not sentence_start:
+                                mid_caps += 1
+                        raw_items.append((seg_index, start, end, piece, sentence_start))
+            else:
+                piece = token
+                if len(piece) >= 2 and piece.isalpha():
+                    raw_total += 1
+                if piece.isalpha():
+                    total_alpha += 1
+                    if len(piece) > 1 and piece[0].isupper() and piece[1:].islower() and not sentence_start:
+                        mid_caps += 1
+                raw_items.append((seg_index, match.start(), match.end(), piece, sentence_start))
+
+    title_case = total_alpha > 20 and mid_caps / max(total_alpha, 1) > 0.4
+
+    for _seg_idx, _start, _end, piece, sentence_start in raw_items:
+        if not _keep_token(piece, options, stopwords):
+            continue
+        lower = piece.lower()
+        bucket = grouped.get(lower)
+        if bucket is None:
+            bucket = {"lower": 0, "mid": 0, "start": 0, "surfaces": Counter()}
+            grouped[lower] = bucket
+        bucket["surfaces"][piece] += 1
+        if piece.isupper() or (piece[0].isupper() and not sentence_start):
+            bucket["mid"] += 1
+        elif piece[0].isupper() and sentence_start:
+            bucket["start"] += 1
+        else:
+            bucket["lower"] += 1
+
+    allowed_lemmas: dict[str, str] = {}
+    for lower, bucket in grouped.items():
+        if _is_proper(lower, bucket, options, lexicon, title_case):
+            continue
+        lemma = lexicon.resolve_lemma(lower)
+        if not lemma or len(lemma) > 40:
+            continue
+        if options.filter_stopwords and lemma in stopwords and lower in stopwords:
+            continue
+        allowed_lemmas[lower] = lemma.lower()
+
+    occurrences: list[ExtractedOccurrence] = []
+    counts: Counter[str] = Counter()
+    surfaces: dict[str, Counter] = defaultdict(Counter)
+    first_sentence: dict[str, str] = {}
+    for seg_index, start, end, piece, _is_start in raw_items:
+        lower = piece.lower()
+        lemma = allowed_lemmas.get(lower)
+        if not lemma:
+            continue
+        sentence = segments[seg_index]
+        occurrences.append(
+            ExtractedOccurrence(
+                lemma=lemma,
+                surface=piece,
+                segment_index=seg_index,
+                char_start=start,
+                char_end=end,
+                sentence=sentence,
+            )
+        )
+        counts[lemma] += 1
+        surfaces[lemma][piece] += 1
+        if lemma not in first_sentence and sum(ch.isalpha() for ch in sentence) >= 8:
+            first_sentence[lemma] = sentence
+
+    words = [
+        ExtractedWord(
+            lemma=lemma,
+            frequency=frequency,
+            surfaces=dict(surfaces[lemma]),
+            example=first_sentence.get(lemma),
+        )
+        for lemma, frequency in counts.items()
+    ]
+    words.sort(key=lambda item: (-item.frequency, item.lemma))
+    return occurrences, words, raw_total
 
 
 def _expand_token(token: str, lexicon) -> list[str]:

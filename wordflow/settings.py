@@ -26,6 +26,7 @@ DEFAULTS: dict[str, str] = {
     "ocr_max_pages": "40",
     "ai_enabled": "0",
     "ai_consent": "0",
+    "ai_sense_disambiguate": "0",
     "ai_base_url": "",
     "ai_model": "",
     "ai_api_key": "",
@@ -35,6 +36,7 @@ DEFAULTS: dict[str, str] = {
     "listen_loop": "0",
     "placement_sentence_rate": "1",
     "talk_model": "small",
+    "mp3_granularity": "sentence",
     "desired_retention": "0.90",
     "leech_threshold": "8",
 }

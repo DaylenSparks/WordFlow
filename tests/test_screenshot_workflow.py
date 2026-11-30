@@ -30,13 +30,17 @@ def test_paste_screenshot_once_and_open_plan(tmp_path, monkeypatch):
         app.processEvents()
         assert page.doc_picker.count() == 1
         document_id = page.doc_picker.currentData()
-        assert page.plan_button.text() == "打开学习计划"
-        page.plan_button.click()
+        assert page.plan_button.text() == "打开学习材料"
+        assert window.is_current("plans")
         plan = window.pages["plans"]
         assert plan.plan.currentData() == document_id
         assert "2 个词待生成例句" in plan.material_status.text()
-        assert not plan.listen.isEnabled()
-        assert [(row["lemma"], row["frequency"]) for row in plan.model.rows] == [("apple", 2), ("bank", 1)]
+        assert plan.read.text() == "阅读原文"
+        plan.words.click()
+        assert window.is_current("plan_words")
+        word_page = window.pages["plan_words"]
+        assert word_page.plan.currentData() == document_id
+        assert [(row["lemma"], row["frequency"]) for row in word_page.model.rows] == [("apple", 2), ("bank", 1)]
         window.go("import")
         page.paste.click()
         assert page.worker.wait(10000)

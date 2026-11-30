@@ -27,7 +27,7 @@ def scan_documents(db_path, dict_path, root, mode, options, worker, ocr_max_page
 
 
 def import_files(db_path, dict_path, paths, options, worker, ocr_max_pages: int = 40,
-                 *, data_dir=None, retry_document_id=None) -> ScanReport:
+                 *, data_dir=None, retry_document_id=None, entry_kind=None, segmentation=None) -> ScanReport:
     store = Store(Path(db_path))
     dictionary = Dictionary(Path(dict_path) if dict_path else None)
     try:
@@ -50,7 +50,10 @@ def import_files(db_path, dict_path, paths, options, worker, ocr_max_pages: int 
                     def progress(message):
                         worker.progress.emit(index - 1, total, f"{path.name} · {message}")
 
-                    item = import_material_file(importer, path, Path(data_dir), progress, worker.cancelled, retry)
+                    item = import_material_file(
+                        importer, path, Path(data_dir), progress, worker.cancelled, retry,
+                        entry_kind=entry_kind, segmentation=segmentation,
+                    )
                 else:
                     item = importer.import_file(path)
                 report.add(item)
@@ -86,7 +89,7 @@ def import_article_file(db_path, dict_path, path, options, ocr_max_pages: int = 
         dictionary.close()
 
 
-def start_session(db_path, dict_path, kind: str, payload: dict) -> dict:
+def start_session(db_path, dict_path, kind: str, payload: dict, *, data_dir=None) -> dict:
     store = Store(Path(db_path))
     dictionary = Dictionary(Path(dict_path) if dict_path else None)
     try:
@@ -97,6 +100,13 @@ def start_session(db_path, dict_path, kind: str, payload: dict) -> dict:
             return service.start_learn(**payload)
         if kind == "review":
             return service.start_review(**payload)
+        if kind in {"verify_read", "verify_listen"}:
+            ability = "read" if kind == "verify_read" else "listen"
+            return service.start_ability_verification(
+                ability=ability,
+                data_dir=Path(data_dir) if data_dir else None,
+                **payload,
+            )
         raise ValueError(kind)
     finally:
         store.close()

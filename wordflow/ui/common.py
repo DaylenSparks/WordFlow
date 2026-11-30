@@ -14,7 +14,7 @@ def app_icon() -> QIcon:
     pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.Antialiasing)
-    painter.setBrush(QColor("#004EA1"))
+    painter.setBrush(QColor("#2563EB"))
     painter.setPen(Qt.NoPen)
     painter.drawRoundedRect(4, 4, 56, 56, 16, 16)
     painter.setPen(QColor("white"))
@@ -100,9 +100,19 @@ def _draw_nav(painter: QPainter, kind: str, color: QColor) -> None:
         painter.drawRoundedRect(QRectF(3.5, 11, 3.2, 5), 1, 1)
         painter.drawRoundedRect(QRectF(8.4, 6, 3.2, 10), 1, 1)
         painter.drawRoundedRect(QRectF(13.3, 8.5, 3.2, 7.5), 1, 1)
-    elif kind == "assistant":
-        painter.drawRoundedRect(QRectF(2.5, 3, 15, 10), 3, 3)
-        painter.drawPolyline([QPointF(7, 13), QPointF(6, 17), QPointF(11, 13)])
+    elif kind in {"assistant", "coach"}:
+        painter.drawRoundedRect(QRectF(2.5, 3, 15, 10.5), 3, 3)
+        painter.drawPolyline([QPointF(7, 13.5), QPointF(6, 17), QPointF(11, 13.5)])
+    elif kind == "gear":
+        import math
+        painter.drawEllipse(QPointF(10, 10), 2.8, 2.8)
+        painter.drawEllipse(QPointF(10, 10), 6.0, 6.0)
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            painter.drawLine(
+                QPointF(10 + 6.0 * math.cos(rad), 10 + 6.0 * math.sin(rad)),
+                QPointF(10 + 8.0 * math.cos(rad), 10 + 8.0 * math.sin(rad)),
+            )
     else:
         painter.drawLine(QPointF(4, 6), QPointF(16, 6))
         painter.drawLine(QPointF(4, 10), QPointF(16, 10))

@@ -4,9 +4,21 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 
 from wordflow.collocation import blank_sentence
 from wordflow.constants import (
+    ABILITIES,
+    ABILITY_LISTEN,
+    ABILITY_READ,
+    ASSIST_NONE,
+    ASSIST_REVEALED_TEXT,
+    AUDIO_SOURCE_NONE,
+    AUDIO_SOURCE_ORIGINAL,
+    AUDIO_SOURCE_TTS,
+    OUTCOME_ASSISTED,
+    OUTCOME_FAIL,
+    OUTCOME_PASS,
     RATING_AGAIN,
     RATING_EASY,
     RATING_GOOD,
@@ -14,6 +26,7 @@ from wordflow.constants import (
     RATING_MASTERED,
 )
 from wordflow.gloss import short_gloss
+from wordflow.materials import active_clip_dir, material_folder
 from wordflow.quiz import Question, QuizBuilder
 from wordflow.srs import apply_placement, apply_rating
 from wordflow.timeutil import now_local
@@ -60,6 +73,177 @@ class StudyService:
             word_ids=word_ids,
         )
         return self._open("learn", mode, ids, limit, document_id, deck_id, require_question=mode != "card")
+
+    def start_ability_verification(
+        self,
+        *,
+        ability: str,
+        limit: int = 20,
+        document_id: int | None = None,
+        due_only: bool = False,
+        sense_ids: list[str] | None = None,
+        data_dir: Path | None = None,
+    ) -> dict:
+        """按词义启动专项能力验证（看拼写能懂 / 只听声音能懂）。"""
+        if ability not in {ABILITY_READ, ABILITY_LISTEN}:
+            raise ValueError(f"桌面练习暂不支持能力：{ability}")
+        targets = self.store.pick_ability_targets(
+            ability=ability,
+            limit=max(limit * 3, limit),
+            document_id=document_id,
+            due_only=due_only,
+            sense_ids=sense_ids,
+        )
+        items: list[dict] = []
+        skipped = 0
+        for row in targets:
+            if len(items) >= limit:
+                break
+            built = self._make_ability_item(row, ability, document_id, data_dir)
+            if built is None:
+                skipped += 1
+                continue
+            items.append(built)
+        if not items:
+            if not targets:
+                msg = "当前范围没有待验证的词义（未确认词义需先在计划词本中确认）。"
+            elif ability == ABILITY_LISTEN:
+                msg = "这些词义缺少可用的原声或例句音频，无法进行盲听验证。"
+            else:
+                msg = "这些词义缺少可靠释义，无法生成验证题。"
+            return {"session_id": None, "queued": 0, "skipped": skipped, "message": msg}
+        session_id = self.store.create_session(f"verify_{ability}", ability, document_id, None, items)
+        message = f"有 {skipped} 个词义因缺少可用音频或释义已跳过。" if skipped else ""
+        return {"session_id": session_id, "queued": len(items), "skipped": skipped, "message": message}
+
+    def _make_ability_item(
+        self,
+        target: dict,
+        ability: str,
+        document_id: int | None,
+        data_dir: Path | None,
+    ) -> dict | None:
+        sense_id = target["sense_id"]
+        word_id = int(target["word_id"])
+        occs = self.store.sense_occurrences_with_audio(sense_id, preferred_document_id=document_id)
+        chosen_occ = occs[0] if occs else None
+        sentence = (
+            (chosen_occ["sentence"] if chosen_occ else "")
+            or target.get("representative_example")
+            or ""
+        ).strip()
+        translation = (chosen_occ.get("translation") if chosen_occ else "") or ""
+
+        audio_path = None
+        audio_source = AUDIO_SOURCE_NONE
+        if ability == ABILITY_LISTEN:
+            if chosen_occ and chosen_occ.get("pack_path") and data_dir is not None:
+                try:
+                    folder = material_folder(Path(data_dir), chosen_occ["pack_path"])
+                    version = chosen_occ.get("active_clip_version") or ""
+                    cdir = active_clip_dir(folder, version)
+                    from wordflow.materials import sentence_rows as _clip_rows
+
+                    clip_rows = _clip_rows(folder, version)
+                    clip_id = chosen_occ.get("clip_id")
+                    surface_low = (chosen_occ.get("surface") or target.get("lemma") or "").lower()
+                    # 校验对应片段确实包含目标词（防止重切拆句后播到不含目标词的片段）
+                    matched_row = next((r for r in clip_rows if str(r.get("id") or "") == str(clip_id or "")), None)
+                    if matched_row and surface_low and surface_low not in (matched_row.get("text") or "").lower():
+                        matched_row = None
+                    if matched_row is None and surface_low:
+                        matched_row = next(
+                            (r for r in clip_rows if surface_low in (r.get("text") or "").lower()),
+                            None,
+                        )
+                    if matched_row:
+                        candidate = cdir / f"{matched_row['id']}.mp3"
+                        if candidate.is_file() and candidate.stat().st_size > 0:
+                            audio_path = str(candidate)
+                            sentence = (matched_row.get("text") or sentence).strip()
+                            translation = (matched_row.get("translation") or translation).strip()
+                            audio_source = (
+                                AUDIO_SOURCE_ORIGINAL
+                                if matched_row.get("audio_source", chosen_occ.get("audio_source")) == AUDIO_SOURCE_ORIGINAL
+                                else AUDIO_SOURCE_TTS
+                            )
+                except ValueError:
+                    pass
+            if audio_source == AUDIO_SOURCE_NONE:
+                if not sentence:
+                    return None
+                audio_source = AUDIO_SOURCE_TTS
+
+        gloss = short_gloss(target.get("gloss_zh")) or (target.get("gloss_zh") or "").strip() or (target.get("usage_en") or "").strip()
+        if not gloss:
+            return None
+        synthetic_sense = {"id": None, "pos": target.get("pos") or "", "gloss_zh": gloss, "is_primary": 1}
+        question = self.quiz.build(
+            word_id=word_id,
+            senses=[synthetic_sense],
+            example=sentence or None,
+            forms=self._answer_forms(word_id),
+        )
+        # 严格要求凑齐 4 个互不冲突选项，避免无选项时 1 键自评直接授予验证通过
+        if question is None or len(question.options) < 4:
+            return None
+        return {
+            "word_id": word_id,
+            "sense_id": None,
+            "learning_sense_id": sense_id,
+            "occurrence_id": chosen_occ["occurrence_id"] if chosen_occ else None,
+            "ability": ability,
+            "audio_path": audio_path,
+            "audio_source": audio_source,
+            "translation": translation,
+            "pos": target.get("pos") or "",
+            "correct": question.correct,
+            "options": question.options,
+            "example": sentence or None,
+        }
+
+    def answer_ability(
+        self,
+        session_id: int,
+        item: dict,
+        *,
+        outcome: str,
+        assist_type: str = ASSIST_NONE,
+        audio_source: str | None = None,
+        chosen: str = "",
+        rating: str | None = None,
+        desired_retention: float = 0.9,
+        leech_threshold: int = 8,
+    ) -> dict:
+        """写入单道能力验证题，经过统一 record_attempt() 保证幂等与按能力隔离。"""
+        sense_id = item.get("learning_sense_id")
+        ability = item.get("ability")
+        if not sense_id or ability not in ABILITIES:
+            raise ValueError("题目缺少有效的学习词义或能力类型。")
+        resolved_audio = audio_source or item.get("audio_source") or AUDIO_SOURCE_NONE
+        if ability == ABILITY_LISTEN and assist_type == ASSIST_REVEALED_TEXT and outcome == OUTCOME_PASS:
+            outcome = OUTCOME_ASSISTED
+        receipt = self.store.record_attempt(
+            sense_id=sense_id,
+            ability=ability,
+            outcome=outcome,
+            assist_type=assist_type,
+            audio_source=resolved_audio,
+            source="desktop",
+            idempotency_key=f"session:{session_id}:item:{item['id']}",
+            rating=rating,
+            session_id=session_id,
+            session_item_id=item["id"],
+            occurrence_id=item.get("occurrence_id"),
+            evidence={
+                "chosen": chosen,
+                "correct_gloss": item.get("correct_gloss") or "",
+                "sentence": item.get("example") or "",
+            },
+            desired_retention=desired_retention,
+            leech_threshold=leech_threshold,
+        )
+        return receipt
 
     def start_review(
         self,
@@ -178,6 +362,20 @@ class StudyService:
         return {"log_id": log_id, "state_before": state_before, "state_after": after, "rating": rating, "result": result}
 
     def undo_last(self, session_id: int | None = None) -> dict | None:
+        if session_id is not None:
+            session = self.store.get_session(session_id)
+            if session and str(session.get("kind") or "").startswith("verify_"):
+                undone = self.store.undo_last_ability_event(session_id=session_id)
+                if undone:
+                    sense = self.store.get_learning_sense(undone["sense_id"])
+                    return {
+                        "word_id": int(sense["word_id"]) if sense else 0,
+                        "lemma": sense["lemma"] if sense else "",
+                        "event_id": undone["event_id"],
+                        "sense_id": undone["sense_id"],
+                        "ability": undone["ability"],
+                    }
+                return None
         return self.store.undo_last_review(session_id)
 
     def abandon(self, session_id: int) -> None:
@@ -187,18 +385,22 @@ class StudyService:
         session = self.store.get_session(session_id)
         items = self.store.session_items(session_id)
         counts = Counter(item["result"] for item in items if item["result"])
-        graded = counts["correct"] + counts["wrong"] + counts["unknown"]
-        wrong_items = [item for item in items if item["result"] in {"wrong", "unknown"}]
+        correct_n = counts["correct"] + counts[OUTCOME_PASS]
+        wrong_n = counts["wrong"] + counts[OUTCOME_FAIL]
+        assisted_n = counts[OUTCOME_ASSISTED]
+        graded = correct_n + wrong_n + counts["unknown"] + assisted_n
+        wrong_items = [item for item in items if item["result"] in {"wrong", "unknown", OUTCOME_FAIL, OUTCOME_ASSISTED}]
         wrong_items.sort(key=lambda item: self.store.frequency_of(item["word_id"]), reverse=True)
         return {
             "session": session,
             "total": sum(counts.values()),
-            "correct": counts["correct"],
-            "wrong": counts["wrong"],
+            "correct": correct_n,
+            "wrong": wrong_n,
+            "assisted": assisted_n,
             "unknown": counts["unknown"],
             "skip": counts["skip"],
             "mastered": counts["mastered"],
-            "accuracy": round((counts["correct"] / graded * 100) if graded else 0, 1),
+            "accuracy": round((correct_n / graded * 100) if graded else 0, 1),
             "learning_ids": [item["word_id"] for item in wrong_items],
             "frequent_wrong": [
                 {

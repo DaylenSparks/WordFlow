@@ -1,4 +1,4 @@
-"""将同一素材的正文、句子音频与学习计划关联起来。"""
+"""将同一素材的正文、版本化句子音频与学习计划关联起来。"""
 
 from __future__ import annotations
 
@@ -9,9 +9,22 @@ from pathlib import Path
 from PySide6.QtCore import QLockFile
 
 from wordflow.ai import material_client_from_settings
-from wordflow.image_material import IMAGE_EXTENSIONS, enrich_image, prepare_image
+from wordflow.constants import (
+    ENTRY_AUDIO_DIALOGUE,
+    ENTRY_SCREENSHOT_VOCAB,
+    ENTRY_VIDEO_TALK,
+    MP3_GRANULARITY_SENTENCE,
+)
+from wordflow.image_material import IMAGE_EXTENSIONS, classify_ocr_lines, enrich_image, prepare_image
 from wordflow.settings import Settings
-from wordflow.talk_clips import MEDIA_EXTENSIONS, enrich_material_talk, prepare_material_talk
+from wordflow.talk_clips import (
+    AUDIO_EXTENSIONS,
+    MEDIA_EXTENSIONS,
+    SegmentationConfig,
+    enrich_material_talk,
+    prepare_material_talk,
+    resegment_material_talk,
+)
 
 
 def material_kind(path: Path) -> str | None:
@@ -23,12 +36,57 @@ def material_kind(path: Path) -> str | None:
     return None
 
 
+def entry_kind_for_path(path: Path, preferred: str | None = None) -> str | None:
+    if preferred in {ENTRY_VIDEO_TALK, ENTRY_AUDIO_DIALOGUE, ENTRY_SCREENSHOT_VOCAB}:
+        return preferred
+    suffix = Path(path).suffix.lower()
+    if suffix in IMAGE_EXTENSIONS:
+        return ENTRY_SCREENSHOT_VOCAB
+    if suffix in AUDIO_EXTENSIONS:
+        return ENTRY_AUDIO_DIALOGUE
+    if suffix in MEDIA_EXTENSIONS:
+        return ENTRY_VIDEO_TALK
+    return None
+
+
 def material_folder(data_dir: Path, pack_path: str) -> Path:
     path = (data_dir / pack_path).resolve()
     root = (data_dir / "materials").resolve()
     if path == root or not path.is_relative_to(root):
         raise ValueError("素材目录不在词流的数据目录中。")
     return path
+
+
+def active_clip_info(folder: Path) -> dict | None:
+    pointer = Path(folder) / "active_clip_set.json"
+    if not pointer.is_file():
+        return None
+    try:
+        data = json.loads(pointer.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("clip_dir"), str):
+            return data
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def active_clip_dir(folder: Path, version_id: str = "") -> Path:
+    folder = Path(folder)
+    if version_id:
+        candidate = folder / "clip_sets" / version_id
+        if candidate.is_dir():
+            return candidate
+    info = active_clip_info(folder)
+    if info:
+        candidate = folder / info["clip_dir"]
+        if candidate.is_dir():
+            return candidate
+    return folder / "sentences_by_sentence"
+
+
+def active_clip_version(folder: Path) -> str:
+    info = active_clip_info(folder)
+    return str(info.get("version") or "") if info else ""
 
 
 def has_media_source_cache(folder: Path) -> bool:
@@ -40,15 +98,16 @@ def has_media_source_cache(folder: Path) -> bool:
         spans = manifest["spans"]
         if not isinstance(spans, list) or not spans:
             return False
-        clips = folder / "sentences_by_sentence"
+        clips = active_clip_dir(folder)
         return all((clips / f"{n:03d}.mp3").stat().st_size > 0 for n in range(1, len(spans) + 1))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
-def sentence_rows(folder: Path) -> list[dict]:
+def sentence_rows(folder: Path, version_id: str = "") -> list[dict]:
+    clip_dir = active_clip_dir(folder, version_id)
     try:
-        rows = json.loads((folder / "sentences_by_sentence" / "index.json").read_text(encoding="utf-8"))
+        rows = json.loads((clip_dir / "index.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     if not isinstance(rows, list):
@@ -66,15 +125,49 @@ def source_fingerprint(path: Path, cancelled) -> str:
     return digest.hexdigest()
 
 
-def import_material_file(importer, path, data_dir, report, cancelled, retry=None):
+def _segments_from_clips(rows: list[dict], *, default_audio_source: str = "original") -> list[dict]:
+    segments: list[dict] = []
+    for index, row in enumerate(rows):
+        segments.append(
+            {
+                "seq": index,
+                "text": row["text"],
+                "translation": row.get("translation") or "",
+                "segment_kind": row.get("segment_kind") or "sentence",
+                "start_sec": row.get("start"),
+                "end_sec": row.get("end"),
+                "audio_source": row.get("audio_source") or default_audio_source,
+                "clip_id": str(row.get("id") or "") or None,
+            }
+        )
+    return segments
+
+
+def import_material_file(
+    importer,
+    path,
+    data_dir,
+    report,
+    cancelled,
+    retry=None,
+    *,
+    entry_kind: str | None = None,
+    segmentation: SegmentationConfig | dict | None = None,
+):
     store = importer.store
     path = Path(path)
     if retry:
         fingerprint, kind = retry["fingerprint"], retry["material_kind"]
+        resolved_entry = retry.get("entry_kind") or entry_kind_for_path(path, entry_kind) or (
+            ENTRY_SCREENSHOT_VOCAB if kind == "image" else ENTRY_VIDEO_TALK
+        )
         if path.is_file() and source_fingerprint(path, cancelled) != fingerprint:
             raise ValueError("这个文件的内容与计划中的原素材不同。请选择原文件，或把新文件作为新素材导入。")
     else:
         kind = material_kind(path)
+        resolved_entry = entry_kind_for_path(path, entry_kind) or (
+            ENTRY_SCREENSHOT_VOCAB if kind == "image" else ENTRY_VIDEO_TALK
+        )
         fingerprint = source_fingerprint(path, cancelled)
     existing = retry or store.find_material(fingerprint)
     pack_path = existing["pack_path"] if existing else f"materials/{fingerprint}"
@@ -86,18 +179,58 @@ def import_material_file(importer, path, data_dir, report, cancelled, retry=None
         raise RuntimeError("这份素材正在另一项导入任务中处理。")
     try:
         settings = Settings(store)
+        seg_cfg: SegmentationConfig | None = None
+        if isinstance(segmentation, SegmentationConfig):
+            seg_cfg = segmentation
+        elif isinstance(segmentation, dict) and segmentation:
+            seg_cfg = SegmentationConfig.from_dict(segmentation)
+        elif resolved_entry == ENTRY_AUDIO_DIALOGUE and not existing:
+            default_granularity = settings.get("mp3_granularity", MP3_GRANULARITY_SENTENCE)
+            if default_granularity != MP3_GRANULARITY_SENTENCE:
+                seg_cfg = SegmentationConfig.preset(default_granularity)
+
+        clip_version = ""
+        material_segments: list[dict] | None = None
         if kind == "image":
             if existing:
                 text = store.get_document(existing["document_id"])["content"]
             else:
                 report("正在本机识别截图中的英文。")
                 text = prepare_image(path, folder)
+            material_segments = classify_ocr_lines(text)
         else:
-            local = prepare_material_talk(path, folder, settings.get("talk_model", "small"),
-                                          data_dir / "models", progress=report, cancelled=cancelled)
+            local = prepare_material_talk(
+                path,
+                folder,
+                settings.get("talk_model", "small"),
+                data_dir / "models",
+                progress=report,
+                cancelled=cancelled,
+                segmentation=seg_cfg,
+            )
             text = local.full_text
+            clip_version = local.clip_version or active_clip_version(folder)
+            material_segments = _segments_from_clips(sentence_rows(folder, clip_version), default_audio_source="original")
         title = f"截图 {fingerprint[:8]}" if path.parent == data_dir / "screenshots" else path.stem
-        result = importer.import_material(title, text, fingerprint, path, kind, pack_path)
+        ai_client = None
+        if settings.flag("ai_sense_disambiguate"):
+            try:
+                ai_client = material_client_from_settings(Settings(store))
+            except Exception:
+                ai_client = None
+        result = importer.import_material(
+            title,
+            text,
+            fingerprint,
+            path,
+            kind,
+            pack_path,
+            entry_kind=resolved_entry,
+            segmentation=seg_cfg.to_dict() if seg_cfg else None,
+            active_clip_version=clip_version,
+            segments=material_segments,
+            ai_client=ai_client,
+        )
         if not result.document_id:
             return result
         try:
@@ -110,8 +243,15 @@ def import_material_file(importer, path, data_dir, report, cancelled, retry=None
                 if not targets:
                     targets = [row["lemma"] for row in words]
                 known, _ = store.list_words(statuses=("mastered",), limit=32)
-                note = enrich_image(folder, targets, [row["lemma"] for row in known], client,
-                                    settings, progress=report, cancelled=cancelled)
+                note = enrich_image(
+                    folder,
+                    targets,
+                    [row["lemma"] for row in known],
+                    client,
+                    settings,
+                    progress=report,
+                    cancelled=cancelled,
+                )
             else:
                 talk = local
                 if client and local.pending_translations:
@@ -125,3 +265,84 @@ def import_material_file(importer, path, data_dir, report, cancelled, retry=None
         return result
     finally:
         lock.unlock()
+
+
+def resegment_plan_audio(
+    store,
+    document_id: int,
+    data_dir: Path,
+    config: SegmentationConfig,
+    *,
+    source_override: Path | None = None,
+    client=None,
+    progress=None,
+    cancelled=None,
+) -> dict:
+    """按新粒度重切 MP3 对话并原子切换活动版本，不丢失原有词义确认与能力进度。"""
+    material = store.get_material(document_id)
+    if not material:
+        raise ValueError("这份计划没有关联的音视频素材。")
+    folder = material_folder(Path(data_dir), material["pack_path"])
+    source = source_override or (Path(material["source_path"]) if material.get("source_path") else None)
+    lock = QLockFile(str(folder / "import.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        raise RuntimeError("这份素材正在另一项任务中处理。")
+    try:
+        talk = resegment_material_talk(
+            folder,
+            config,
+            source=source,
+            client=client,
+            progress=progress,
+            cancelled=cancelled,
+        )
+        # 在同一事务内更新活动版本指针与片段映射；若原段被拆成多段且任一新段不含完整原段，则清空 clip_id 由听测按目标词精确匹配
+        new_rows = sentence_rows(folder, talk.clip_version)
+        existing_segs = store.document_segments(document_id)
+        with store.tx():
+            store.update_material_config(
+                document_id,
+                entry_kind=material.get("entry_kind") or ENTRY_AUDIO_DIALOGUE,
+                segmentation=config.to_dict(),
+                active_clip_version=talk.clip_version,
+            )
+            if existing_segs and new_rows:
+                for seg in existing_segs:
+                    matched_clip = _match_clip_for_segment(seg, new_rows)
+                    store.conn.execute(
+                        "UPDATE material_segments SET clip_id = ?, audio_source = ? WHERE id = ?",
+                        (matched_clip, "original" if matched_clip else "none", seg["id"]),
+                    )
+        return {
+            "document_id": document_id,
+            "clip_version": talk.clip_version,
+            "clips": talk.clips,
+            "warning": talk.warning,
+        }
+    finally:
+        lock.unlock()
+
+
+def _match_clip_for_segment(seg: dict, clips: list[dict]) -> str | None:
+    """只有当单个新片段完整覆盖该段文本时才直接绑定 clip_id，避免一段拆成两句后播错词。"""
+    seg_text = " ".join((seg.get("text") or "").lower().split())
+    if seg_text:
+        for row in clips:
+            clip_text = " ".join((row.get("text") or "").lower().split())
+            if seg_text in clip_text:
+                return str(row.get("id") or "")
+    s_start = seg.get("start_sec")
+    s_end = seg.get("end_sec")
+    if s_start is not None and s_end is not None:
+        covering = [
+            row
+            for row in clips
+            if row.get("start") is not None
+            and row.get("end") is not None
+            and float(row["start"]) <= float(s_start) + 0.15
+            and float(row["end"]) >= float(s_end) - 0.15
+        ]
+        if len(covering) == 1:
+            return str(covering[0].get("id") or "")
+    return None

@@ -92,3 +92,41 @@ def maybe_auto_backup(store, folder: Path) -> Path | None:
     for old in kept[:-10]:
         old.unlink(missing_ok=True)
     return dest
+
+
+def inspect_material_availability(store, data_dir: Path) -> dict:
+    """检查数据库恢复后各学习素材的原声与源文件可用性。"""
+    from wordflow.materials import active_clip_dir, material_folder, sentence_rows
+
+    root = Path(data_dir)
+    ready: list[dict] = []
+    missing_audio: list[dict] = []
+    for doc in store.list_study_plans():
+        mat = store.get_material(doc["id"])
+        if not mat:
+            continue
+        try:
+            folder = material_folder(root, mat["pack_path"])
+        except ValueError:
+            missing_audio.append({"document_id": doc["id"], "title": doc["title"], "reason": "素材目录无效"})
+            continue
+        clips = sentence_rows(folder, mat.get("active_clip_version") or "")
+        clip_dir = active_clip_dir(folder, mat.get("active_clip_version") or "")
+        audio_count = sum(
+            1 for row in clips if str(row.get("id", "")).isdigit() and (clip_dir / f"{row['id']}.mp3").is_file()
+        )
+        source_exists = bool(mat.get("source_path") and Path(mat["source_path"]).is_file())
+        info = {
+            "document_id": doc["id"],
+            "title": doc["title"],
+            "entry_kind": mat.get("entry_kind") or mat.get("material_kind") or "",
+            "audio_count": audio_count,
+            "total_clips": len(clips),
+            "source_exists": source_exists,
+        }
+        if audio_count > 0 or info["entry_kind"] in {"image", "screenshot_vocab"}:
+            ready.append(info)
+        else:
+            missing_audio.append({**info, "reason": "原声缺失，需重新定位原文件或补齐素材"})
+    return {"ready": ready, "missing_audio": missing_audio}
+

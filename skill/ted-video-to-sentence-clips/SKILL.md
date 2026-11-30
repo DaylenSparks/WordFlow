@@ -17,7 +17,11 @@ Then tell the user where everything lives.
 
 ## WordFlow desktop app
 
-The repo's `wordflow/talk_clips.py` implements local transcription, sentence alignment, short-clip merging, MP3 export, and transcript generation. In the desktop app, open 在线助手 → 视频文案. Output goes to the WordFlow data directory under `talks/`. The first run downloads the speech model. The app sends transcript text for Chinese translation only if the user opts in for that run and has configured the online assistant. Otherwise it marks the Chinese text as 待补充. For an existing virtual environment, install the updated `requirements.txt` first.
+The repo's `wordflow/talk_clips.py` implements local transcription, sentence alignment, short-clip merging, versioned MP3 re-segmentation, MP3 export, and transcript generation.
+
+- **Standalone transcript & clip export**: In the desktop app, open **设置与 API Key → 视频文案**. Output goes to the WordFlow data directory under `talks/`.
+- **Learning plan materials (app-managed)**: Importing MP4 talks or MP3 dialogues from **学习材料 → 导入素材** stores materials under `materials/<fingerprint>/` with versioned `clip_sets/<version>/` + `active_clip_set.json` (plus legacy `sentences_by_sentence/` fallback). Do **not** manually overwrite or delete numbered MP3s inside `materials/`—use the app's re-segmentation flow instead.
+- Speech weights are downloaded only when no usable local Whisper model is found under `models/`. The app sends transcript text for Chinese translation only if the user has configured and authorized online processing; otherwise missing lines stay marked as `待补充`. For an existing virtual environment, install `requirements.txt` first.
 
 Related but different: [Split video into sentence audio](sand-workflow:split-video-into-sentence-audio) cuts on **pauses**. Prefer **this** skill for follow-along / sentence study.
 
@@ -95,7 +99,9 @@ For short clip `S` at index `i`:
 
 Build merge **groups** (chains of shorts absorbed into a chosen neighbor), then emit one span per group: concatenate texts with spaces, `start = min`, `end = max`.
 
-#### Re-cut and refresh
+#### Re-cut and refresh (standalone `talks/` export folders only)
+> **Scope limit**: Apply the manual file overwrite / cleanup steps below **only** to standalone exported talk folders (`talks/` or `/workspace/ted/...`). Never run in-place deletion against app-managed `materials/<fingerprint>/` folders, which use versioned `clip_sets/` and `active_clip_set.json`.
+
 1. From `talk.wav`, re-export contiguous `001.mp3`…`NNN.mp3` for final spans; delete leftover higher-numbered old mp3s.
 2. Rewrite `index.json` / `index.md` (preserve schema: `n`+`file` or `id`). Mark merged rows with a note such as `merged-short` / `merged-lt4s`.
 3. Rebuild `ted_bilingual.md` (+ `.docx` when practical) to match final clip order; concatenate prior ZH pieces for merged groups when available.

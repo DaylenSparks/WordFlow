@@ -1,4 +1,4 @@
-"""跨模块共用的状态和界面文案。"""
+"""跨模块共用的状态、能力、入口类型和界面文案。"""
 
 STATUS_UNTESTED = "untested"
 STATUS_PENDING = "pending"
@@ -22,3 +22,74 @@ RATING_GOOD = "good"
 RATING_EASY = "easy"
 RATING_MASTERED = "mastered"
 RATING_SKIP = "skip"
+
+# 三种独立验证的能力
+ABILITY_READ = "read"
+ABILITY_LISTEN = "listen"
+ABILITY_SPEAK = "speak"
+ABILITIES = (ABILITY_READ, ABILITY_LISTEN, ABILITY_SPEAK)
+
+ABILITY_LABELS = {
+    ABILITY_READ: "看拼写能懂",
+    ABILITY_LISTEN: "只听声音能懂",
+    ABILITY_SPEAK: "聊天能独立说出",
+}
+
+# 验证结果与辅助方式
+OUTCOME_PASS = "pass"
+OUTCOME_FAIL = "fail"
+OUTCOME_ASSISTED = "assisted"
+OUTCOME_UNOBSERVED = "unobserved"
+
+ASSIST_NONE = "none"
+ASSIST_REVEALED_TEXT = "revealed_text"
+ASSIST_PROMPTED = "prompted"
+ASSIST_IMITATED = "imitated"
+
+AUDIO_SOURCE_NONE = "none"
+AUDIO_SOURCE_ORIGINAL = "original"
+AUDIO_SOURCE_TTS = "tts"
+
+AUDIO_SOURCE_LABELS = {
+    AUDIO_SOURCE_ORIGINAL: "原声",
+    AUDIO_SOURCE_TTS: "合成音",
+    AUDIO_SOURCE_NONE: "无音频",
+}
+
+# 词义匹配状态
+MATCH_AUTO = "auto"
+MATCH_CONFIRMED = "confirmed"
+MATCH_NEEDS_CONFIRMATION = "needs_confirmation"
+MATCH_NEW_SENSE = "new_sense"
+
+MATCH_STATUS_LABELS = {
+    MATCH_AUTO: "已自动匹配",
+    MATCH_CONFIRMED: "已确认用法",
+    MATCH_NEEDS_CONFIRMATION: "待确认词义",
+    MATCH_NEW_SENSE: "新义项待验证",
+}
+
+# 三种核心学习计划入口（保留旧文档兼容）
+ENTRY_VIDEO_TALK = "video_talk"
+ENTRY_AUDIO_DIALOGUE = "audio_dialogue"
+ENTRY_SCREENSHOT_VOCAB = "screenshot_vocab"
+ENTRY_LEGACY_DOCUMENT = "document"
+
+ENTRY_KIND_LABELS = {
+    ENTRY_VIDEO_TALK: "MP4 演讲",
+    ENTRY_AUDIO_DIALOGUE: "MP3 对话",
+    ENTRY_SCREENSHOT_VOCAB: "截图提词",
+    ENTRY_LEGACY_DOCUMENT: "其他文档",
+}
+
+# MP3 对话切句粒度档位
+MP3_GRANULARITY_SHORT = "short"
+MP3_GRANULARITY_SENTENCE = "sentence"
+MP3_GRANULARITY_GROUP = "group"
+MP3_GRANULARITIES = (MP3_GRANULARITY_SHORT, MP3_GRANULARITY_SENTENCE, MP3_GRANULARITY_GROUP)
+
+MP3_GRANULARITY_LABELS = {
+    MP3_GRANULARITY_SHORT: "短句（按停顿/应答细切）",
+    MP3_GRANULARITY_SENTENCE: "完整句（标准按句切分）",
+    MP3_GRANULARITY_GROUP: "相邻句组（合并短对话段）",
+}

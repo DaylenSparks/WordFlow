@@ -18,8 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from wordflow.ui.chart import BarChart
-from wordflow.ui.coach_records import CoachRecordsWidget
-from wordflow.ui.common import card, fill_study_plan_combo, page_header, section_title, stat_card
+from wordflow.ui.common import card, fill_study_plan_combo, section_title, stat_card
 
 
 class DashboardPage(QWidget):
@@ -27,25 +26,39 @@ class DashboardPage(QWidget):
         super().__init__()
         self.ctx = ctx
         self.navigator = navigator
+        scheme_b = True
         layout = QVBoxLayout(self)
-        layout.setSpacing(16)
-        top = QHBoxLayout()
-        top.setSpacing(16)
-        top.addWidget(page_header("今天", "先复习到期的词，再学习新词。"), 1)
-        scope = QVBoxLayout()
-        scope.setSpacing(4)
-        scope_label = QLabel("学习范围")
-        scope_label.setObjectName("muted")
+        layout.setSpacing(12 if scheme_b else 16)
+        scope_label = QLabel("当前学习计划")
+        scope_label.setObjectName("pageTitle")
         self.plan = QComboBox()
-        self.plan.setMinimumWidth(180)
-        self.plan.setMaximumWidth(260)
+        self.plan.setAccessibleName("切换当前学习计划")
+        self.plan.setMinimumHeight(36 if scheme_b else 42)
+        self.plan.setMinimumContentsLength(8)
         self.plan.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.plan.setCursor(Qt.PointingHandCursor)
         scope_label.setBuddy(self.plan)
-        self.plan.currentIndexChanged.connect(lambda _index: self.on_show())
-        scope.addWidget(scope_label)
-        scope.addWidget(self.plan)
-        top.addLayout(scope)
-        layout.addLayout(top)
+        self.plan.currentIndexChanged.connect(self._plan_changed)
+        self.open_material = QPushButton("打开学习材料")
+        self.open_material.setObjectName("secondary")
+        self.open_material.clicked.connect(self._open_material)
+        if scheme_b:
+            top_bar = QHBoxLayout()
+            top_bar.setSpacing(10)
+            top_bar.addWidget(scope_label)
+            top_bar.addStretch(1)
+            self.plan.setMaximumWidth(340)
+            top_bar.addWidget(self.plan, 1)
+            top_bar.addWidget(self.open_material)
+            layout.addLayout(top_bar)
+        else:
+            plan_card, scope = card()
+            scope.addWidget(scope_label)
+            plan_row = QHBoxLayout()
+            plan_row.addWidget(self.plan, 1)
+            plan_row.addWidget(self.open_material)
+            scope.addLayout(plan_row)
+            layout.addWidget(plan_card)
         self.banner = QLabel()
         self.banner.setObjectName("banner")
         self.banner.setWordWrap(True)
@@ -55,12 +68,12 @@ class DashboardPage(QWidget):
         hero = QFrame()
         hero.setObjectName("hero")
         shadow = QGraphicsDropShadowEffect(hero)
-        shadow.setBlurRadius(18)
-        shadow.setOffset(0, 4)
-        shadow.setColor(QColor(80, 120, 180, 28))
+        shadow.setBlurRadius(22)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(30, 58, 138, 18))
         hero.setGraphicsEffect(shadow)
         hero_layout = QHBoxLayout(hero)
-        hero_layout.setContentsMargins(22, 22, 22, 22)
+        hero_layout.setContentsMargins(20, 16, 20, 16) if scheme_b else hero_layout.setContentsMargins(22, 22, 22, 22)
         hero_layout.setSpacing(18)
         left = QVBoxLayout()
         left.setSpacing(4)
@@ -114,26 +127,29 @@ class DashboardPage(QWidget):
             ("studied", "今日已学词数"),
             ("total", "词库"),
             ("learning", "生词"),
-            ("mastered", "熟词"),
             ("untested", "尚未测试"),
         )
         for index, (key, caption) in enumerate(metrics):
             frame, value = stat_card(caption)
+            if scheme_b and frame.layout():
+                frame.layout().setContentsMargins(15, 11, 15, 11)
+                frame.layout().setSpacing(4)
             self.cards[key] = value
-            grid.addWidget(frame, index // 3, index % 3)
-        for column in range(3):
+            if index < 2:
+                grid.addWidget(frame, 0, index * 3, 1, 3)
+            else:
+                grid.addWidget(frame, 1, (index - 2) * 2, 1, 2)
+        for column in range(6):
             grid.setColumnStretch(column, 1)
         layout.addLayout(grid)
-        self.coach = CoachRecordsWidget(ctx, self)
-        layout.addWidget(self.coach)
         self.charts = QBoxLayout(QBoxLayout.LeftToRight)
         self.charts.setSpacing(12)
         self.chart = BarChart(empty_text="这 7 天还没有练习记录")
-        self.chart.setMinimumHeight(168)
-        self.chart.setMaximumHeight(190)
+        self.chart.setMinimumHeight(164)
+        self.chart.setMaximumHeight(178 if scheme_b else 190)
         self.forecast = BarChart(empty_text="这 7 天没有到期词")
-        self.forecast.setMinimumHeight(168)
-        self.forecast.setMaximumHeight(190)
+        self.forecast.setMinimumHeight(164)
+        self.forecast.setMaximumHeight(178 if scheme_b else 190)
         self.charts.addWidget(self._chart_card("最近 7 天学习量", self.chart), 1)
         self.charts.addWidget(self._chart_card("未来 7 天到期", self.forecast), 1)
         layout.addLayout(self.charts)
@@ -156,6 +172,13 @@ class DashboardPage(QWidget):
         if kind in {"review", "learn", "placement"}:
             self.navigator.pages[kind].select_plan(plan_id)
 
+    def _open_material(self) -> None:
+        plan_id = self.plan.currentData()
+        if plan_id is None:
+            self.navigator.go("plans")
+        else:
+            self.navigator.open_material(plan_id)
+
     def _chart_card(self, title: str, chart: BarChart) -> QWidget:
         frame, inner = card()
         inner.addWidget(section_title(title))
@@ -163,10 +186,19 @@ class DashboardPage(QWidget):
         return frame
 
     def on_show(self) -> None:
-        self.coach.refresh(self.coach.page_id())
-        fill_study_plan_combo(self.plan, self.ctx.store, self.plan.currentData(), all_label="全部")
+        current_id = self.navigator.active_plan_id()
+        fill_study_plan_combo(self.plan, self.ctx.store, current_id, all_label="全部学习计划")
+        if current_id != self.plan.currentData():
+            self.navigator.set_active_plan(self.plan.currentData())
+        self._refresh()
+
+    def _plan_changed(self) -> None:
+        self.navigator.set_active_plan(self.plan.currentData())
+        self._refresh()
+
+    def _refresh(self) -> None:
         plan_id = self.plan.currentData()
-        self.plan.setToolTip(self.plan.currentText())
+        self.plan.setToolTip(f"切换学习计划（当前：{self.plan.currentText()}）")
         goal = self.ctx.settings.integer("daily_new_limit", 20)
         data = self.ctx.store.dashboard(goal, plan_id)
         counts = data["counts"]
@@ -188,7 +220,6 @@ class DashboardPage(QWidget):
         self.cards["due"].setText(str(data["due_total"]))
         self.cards["total"].setText(str(counts["total"]))
         self.cards["learning"].setText(str(counts["learning"] + counts["reviewing"]))
-        self.cards["mastered"].setText(str(counts["mastered"]))
         self.cards["untested"].setText(str(counts["untested"]))
         self.cards["goal"].setText(str(goal))
         self.cards["studied"].setText(str(data["studied_today"]))

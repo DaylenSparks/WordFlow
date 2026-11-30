@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 
+from wordflow.builtin_plans import ensure_default_basic850_plan
 from wordflow.context import AppContext
 from wordflow.logging_setup import setup_logging
 from wordflow.paths import log_path
@@ -31,6 +32,7 @@ def main() -> int:
 
     sys.excepthook = handle_exception
     ctx = AppContext()
+    ensure_default_basic850_plan(ctx.store, ctx.dictionary, ctx.settings)
     app.setStyleSheet(build_qss(ctx.settings.get("theme", "light")))
     window = MainWindow(ctx)
     window.show()

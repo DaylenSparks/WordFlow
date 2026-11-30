@@ -18,7 +18,22 @@ from PySide6.QtWidgets import (
 )
 
 from wordflow.collocation import phrases_in_sentences
-from wordflow.constants import RATING_AGAIN, RATING_GOOD, RATING_HARD, RATING_MASTERED
+from wordflow.constants import (
+    ABILITY_LISTEN,
+    ABILITY_READ,
+    ASSIST_NONE,
+    ASSIST_REVEALED_TEXT,
+    AUDIO_SOURCE_LABELS,
+    AUDIO_SOURCE_ORIGINAL,
+    AUDIO_SOURCE_TTS,
+    OUTCOME_ASSISTED,
+    OUTCOME_FAIL,
+    OUTCOME_PASS,
+    RATING_AGAIN,
+    RATING_GOOD,
+    RATING_HARD,
+    RATING_MASTERED,
+)
 from wordflow.gloss import norm_gloss
 from wordflow.playback import ClipPlayer
 from wordflow.srs import clamp_retention, format_interval, preview_intervals, retrievability
@@ -56,6 +71,9 @@ class StudyWidget(QWidget):
             self.index += 1
         self.phase = "ask"
         self.record = None
+        self._sentence_revealed = False
+        self._actual_audio_source = "none"
+        self._audio_played_ok = False
         self.option_buttons: list[QPushButton] = []
         self.sentence_rate = 1.0
         self._sentence_text = ""
@@ -167,18 +185,22 @@ class StudyWidget(QWidget):
         actions = QHBoxLayout()
         self.reveal_button = QPushButton("显示释义")
         self.reveal_button.clicked.connect(self._reveal_card)
+        self.reveal_sentence_button = QPushButton("显示原句")
+        self.reveal_sentence_button.clicked.connect(self._reveal_sentence)
+        self.reveal_sentence_button.hide()
         self.next_button = QPushButton("下一题")
         self.next_button.setObjectName("primary")
         self.next_button.clicked.connect(self._next)
-        edit = QPushButton("编辑释义")
-        edit.clicked.connect(self._edit)
+        self.edit_button = QPushButton("编辑释义")
+        self.edit_button.clicked.connect(self._edit)
         undo = QPushButton("撤销上一题")
         undo.clicked.connect(self._undo)
         leave = QPushButton("暂停并退出")
         leave.clicked.connect(self.paused.emit)
         actions.addWidget(self.reveal_button)
+        actions.addWidget(self.reveal_sentence_button)
         actions.addWidget(self.next_button)
-        actions.addWidget(edit)
+        actions.addWidget(self.edit_button)
         actions.addWidget(undo)
         actions.addStretch(1)
         actions.addWidget(leave)
@@ -206,7 +228,14 @@ class StudyWidget(QWidget):
     def _mode(self) -> str:
         if self.session["kind"] == "placement":
             return "placement"
+        if self.session["kind"] == "verify_read":
+            return "verify_read"
+        if self.session["kind"] == "verify_listen":
+            return "verify_listen"
         return self.session["mode"] or "card"
+
+    def _is_ability_session(self) -> bool:
+        return self._mode() in {"verify_read", "verify_listen"}
 
     def _clear(self, layout) -> None:
         while layout.count():
@@ -219,7 +248,7 @@ class StudyWidget(QWidget):
     def _render(self) -> None:
         item = self.current
         mode = self._mode()
-        prompts = {"spell": "拼写", "cloze": "填空", "listen": "听音"}
+        prompts = {"spell": "拼写", "cloze": "填空", "listen": "听音", "verify_listen": "盲听验证"}
         hide_word = mode in prompts and self.phase == "ask"
         self.progress.setText(f"{self.index + 1} / {len(self.items)}")
         self.progress_bar.setMaximum(max(1, len(self.items)))
@@ -227,15 +256,32 @@ class StudyWidget(QWidget):
         self.word.setText(prompts[mode] if hide_word else item["display"] or item["lemma"])
         self.phonetic.setText("" if hide_word else format_phonetic(item["phonetic"]))
         placement = mode == "placement"
-        self.speak_button.setText("朗读单词" if placement else "朗读")
+        verify_listen = mode == "verify_listen"
+        self.speak_button.setText("重播音频" if verify_listen else ("朗读单词" if placement else "朗读"))
         self.speak_button.setVisible(not (mode == "cloze" and self.phase == "ask"))
         self.speak_sentence.setVisible(placement)
         for button in self.sentence_rate_buttons.values():
-            button.setVisible(placement)
+            button.setVisible(placement or verify_listen)
         self.pos_label.setText("" if hide_word else f"词性：{item['prompt_pos']}" if item.get("prompt_pos") else "")
-        self.example.setText("" if hide_word and mode != "cloze" else item["example"] or "")
+        if verify_listen:
+            if self.phase == "ask" and not self._sentence_revealed:
+                self.example.setText("")
+            else:
+                tr = (item.get("translation") or "").strip()
+                en = (item.get("example") or "").strip()
+                self.example.setText(f"{en}\n{tr}" if (tr and self.phase == "feedback") else en)
+        else:
+            self.example.setText("" if hide_word and mode != "cloze" else item["example"] or "")
         show_answer = self.phase in {"rate", "feedback"}
-        self.answer_box.setText(self._sense_text() if show_answer and mode != "cloze" else item["lemma"] if mode == "cloze" and self.phase == "feedback" else "")
+        self.answer_box.setText(
+            (item.get("correct_gloss") or self._sense_text())
+            if show_answer and self._is_ability_session()
+            else self._sense_text()
+            if show_answer and mode != "cloze"
+            else item["lemma"]
+            if mode == "cloze" and self.phase == "feedback"
+            else ""
+        )
         if mode == "card" and self.phase == "ask":
             self.prompt.setText("先回忆词义，再显示释义。")
         elif mode == "spell" and self.phase == "ask":
@@ -244,6 +290,14 @@ class StudyWidget(QWidget):
             self.prompt.setText("根据你文章里的句子，填出空缺的单词。不会朗读这个词。")
         elif mode == "listen" and self.phase == "ask":
             self.prompt.setText("听读音，选择中文意思。作答前不显示单词。")
+        elif mode == "verify_listen" and self.phase == "ask":
+            src_label = AUDIO_SOURCE_LABELS.get(item.get("audio_source") or AUDIO_SOURCE_TTS, "音频")
+            if self._sentence_revealed:
+                self.prompt.setText(f"{src_label} · 已显示原句（本次将记为辅助练习，不计入无提示盲听通过）。")
+            else:
+                self.prompt.setText(f"{src_label}盲听 · 先听声音判断词义，按需点「显示原句」。")
+        elif mode == "verify_read" and self.phase == "ask":
+            self.prompt.setText("看拼写与原句语境，判断这个词在此处的含义。")
         elif mode == "placement":
             self.prompt.setText("请选择这个词性下的中文意思。只有一个选项是正确的。")
         elif mode == "quiz" and self.phase == "ask":
@@ -254,24 +308,30 @@ class StudyWidget(QWidget):
         if not self.spell.isHidden():
             self.spell.clear()
         self.reveal_button.setVisible(mode == "card" and self.phase == "ask")
+        self.reveal_sentence_button.setVisible(
+            verify_listen and self.phase == "ask" and not self._sentence_revealed and bool(item.get("example"))
+        )
+        # 能力验证作答前禁用「编辑释义」，避免绕过题面偷看词头与正确答案
+        self.edit_button.setVisible(not (self._is_ability_session() and self.phase == "ask"))
         self.next_button.setVisible(self.phase == "feedback")
         self._clear(self.option_host)
         self._clear(self.extra)
         self.option_buttons = []
-        if mode in {"placement", "quiz", "listen"} and self.phase in {"ask", "feedback"}:
-            chosen = (self.record or {}).get("chosen")
-            for index, option in enumerate(item["options"]):
-                button = QPushButton(f"{chr(65 + index)}.  {option}")
-                if self.phase == "ask":
-                    button.clicked.connect(lambda _checked=False, number=index: self._choose(number))
-                else:
-                    button.setEnabled(False)
-                    if norm_gloss(option) == norm_gloss(item.get("correct_gloss")):
-                        mark_button(button, "correct")
-                    elif chosen and norm_gloss(option) == norm_gloss(chosen):
-                        mark_button(button, "wrong")
-                self.option_host.addWidget(button)
-                self.option_buttons.append(button)
+        if mode in {"placement", "quiz", "listen", "verify_read", "verify_listen"} and self.phase in {"ask", "feedback"}:
+            if item["options"]:
+                chosen = (self.record or {}).get("chosen")
+                for index, option in enumerate(item["options"]):
+                    button = QPushButton(f"{chr(65 + index)}.  {option}")
+                    if self.phase == "ask":
+                        button.clicked.connect(lambda _checked=False, number=index: self._choose(number))
+                    else:
+                        button.setEnabled(False)
+                        if norm_gloss(option) == norm_gloss(item.get("correct_gloss")):
+                            mark_button(button, "correct")
+                        elif chosen and norm_gloss(option) == norm_gloss(chosen):
+                            mark_button(button, "wrong")
+                    self.option_host.addWidget(button)
+                    self.option_buttons.append(button)
         if mode == "placement" and self.phase in {"ask", "feedback"}:
             actions = [("加入生词本", "unknown"), ("加入熟词本", "mastered")]
             if self.phase == "ask":
@@ -293,28 +353,42 @@ class StudyWidget(QWidget):
                 button.clicked.connect(lambda _checked=False, value=rating: self._amend(value))
                 self.extra.addWidget(button)
         if self.phase == "feedback" and self.record:
-            result = self.record["result"]
-            gloss = item.get("correct_gloss") or "待补充"
-            scheduled = self._scheduled_text()
-            if result == "correct":
-                self.feedback.setText(f"答对了。{gloss}{scheduled}")
-            elif result == "unknown":
-                self.feedback.setText(f"已加入生词本。正确答案：{gloss}。{scheduled}")
-            elif result == "wrong":
-                chosen = self.record.get("chosen") or ""
-                if mode in {"spell", "cloze"}:
-                    self.feedback.setText(f"正确拼写：{item['lemma']}。你的输入：{chosen or '（空白）'}。{scheduled}")
+            if self._is_ability_session():
+                outcome = self.record.get("outcome") or self.record.get("result")
+                gloss = item.get("correct_gloss") or "待补充"
+                src_label = AUDIO_SOURCE_LABELS.get(self.record.get("audio_source") or item.get("audio_source") or "", "")
+                if outcome == OUTCOME_PASS:
+                    extra_src = f"（{src_label}）" if mode == "verify_listen" and src_label else ""
+                    self.feedback.setText(f"无提示验证通过{extra_src}：{gloss}")
+                elif outcome == OUTCOME_ASSISTED:
+                    self.feedback.setText(f"已记为查看原句后的辅助练习（不计入盲听通过）：{gloss}")
                 else:
-                    extra = f"你选择了：{chosen}。 " if chosen else ""
-                    self.feedback.setText(f"正确答案：{gloss}。{extra}{scheduled}")
-            elif result == "mastered":
-                self.feedback.setText(f"已加入熟词本。{gloss}。{scheduled}")
+                    self.feedback.setText(f"未通过，已排入复查。正确词义：{gloss}")
             else:
-                self.feedback.setText(scheduled)
+                result = self.record["result"]
+                gloss = item.get("correct_gloss") or "待补充"
+                scheduled = self._scheduled_text()
+                if result == "correct":
+                    self.feedback.setText(f"答对了。{gloss}{scheduled}")
+                elif result == "unknown":
+                    self.feedback.setText(f"已加入生词本。正确答案：{gloss}。{scheduled}")
+                elif result == "wrong":
+                    chosen = self.record.get("chosen") or ""
+                    if mode in {"spell", "cloze"}:
+                        self.feedback.setText(f"正确拼写：{item['lemma']}。你的输入：{chosen or '（空白）'}。{scheduled}")
+                    else:
+                        extra = f"你选择了：{chosen}。 " if chosen else ""
+                        self.feedback.setText(f"正确答案：{gloss}。{extra}{scheduled}")
+                elif result == "mastered":
+                    self.feedback.setText(f"已加入熟词本。{gloss}。{scheduled}")
+                else:
+                    self.feedback.setText(scheduled)
         else:
             self.feedback.setText("")
         self._show_memory(hide_word)
-        if mode == "listen" and self.phase == "ask":
+        if mode == "verify_listen" and self.phase == "ask":
+            self._play_ability_audio(False)
+        elif mode == "listen" and self.phase == "ask":
             self._speak(False)
         elif self.phase == "ask" and mode != "cloze" and self.ctx.settings.flag("auto_speak"):
             self._speak(False)
@@ -334,6 +408,9 @@ class StudyWidget(QWidget):
         return "\n".join(lines)
 
     def _speak(self, manual: bool) -> None:
+        if self._mode() == "verify_listen":
+            self._play_ability_audio(manual)
+            return
         if self._mode() == "cloze" and self.phase == "ask":
             return
         self.sentence_player.stop()
@@ -343,6 +420,31 @@ class StudyWidget(QWidget):
         ok, message = self.ctx.speech.speak(text)
         if manual and not ok:
             tell(self, message, "warn")
+
+    def _play_ability_audio(self, manual: bool) -> None:
+        item = self.current
+        audio_path = item.get("audio_path")
+        if audio_path and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 0:
+            self.sentence_player.stop()
+            self.sentence_player.rate = self.sentence_rate
+            self._actual_audio_source = (
+                AUDIO_SOURCE_ORIGINAL if item.get("audio_source") == AUDIO_SOURCE_ORIGINAL else AUDIO_SOURCE_TTS
+            )
+            self._audio_played_ok = True
+            self.sentence_player.play_file(str(audio_path))
+            return
+        ok = self._speak_sentence(manual)
+        if ok:
+            self._actual_audio_source = AUDIO_SOURCE_TTS
+            self._audio_played_ok = True
+        else:
+            self._actual_audio_source = "none"
+            self._audio_played_ok = False
+
+    def _reveal_sentence(self) -> None:
+        if self._mode() == "verify_listen" and self.phase == "ask":
+            self._sentence_revealed = True
+            self._render()
 
     def _restore_sentence_rate(self) -> None:
         rate = self.ctx.settings.real("placement_sentence_rate", 1.0)
@@ -360,25 +462,26 @@ class StudyWidget(QWidget):
         if replay and example and example == self._sentence_text and (self.sentence_player._playing or self.sentence_player._paused):
             self.sentence_player.set_rate(rate)
 
-    def _speak_sentence(self, manual: bool) -> None:
+    def _speak_sentence(self, manual: bool) -> bool:
         text = (self.current.get("example") or "").strip()
         if not text:
             if manual:
                 tell(self, "这个单词没有实例句子。", "warn")
-            return
+            return False
         self.sentence_player.stop()
         if text != self._sentence_text or self._sentence_wav is None or not self._sentence_wav.is_file():
             path, message = self.ctx.speech.synthesize(text)
             if path is None:
                 if manual:
                     tell(self, message, "warn")
-                return
+                return False
             self._forget_tts(path)
             self._sentence_text = text
             self._sentence_wav = path
             self._tts_files.append(path)
         self.sentence_player.rate = self.sentence_rate
         self.sentence_player.play_file(str(self._sentence_wav))
+        return True
 
     def _forget_tts(self, keep: Path) -> None:
         for path in list(self._tts_files):
@@ -388,6 +491,9 @@ class StudyWidget(QWidget):
             self._tts_files.remove(path)
 
     def _sentence_failed(self, message: str) -> None:
+        if self._mode() == "verify_listen":
+            self._audio_played_ok = False
+            self._actual_audio_source = "none"
         if message:
             tell(self, message, "warn")
 
@@ -396,8 +502,41 @@ class StudyWidget(QWidget):
             return
         chosen = self.current["options"][index]
         correct = norm_gloss(chosen) == norm_gloss(self.current.get("correct_gloss"))
+        if self._is_ability_session():
+            self._submit_ability(OUTCOME_PASS if correct else OUTCOME_FAIL, chosen)
+            return
         result = "correct" if correct else "wrong"
         self._save(result=result, rating=RATING_GOOD if correct else RATING_AGAIN, chosen=chosen)
+        self.phase = "feedback"
+        self._render()
+
+    def _submit_ability(self, outcome: str, chosen: str) -> None:
+        if self._mode() == "verify_listen" and (not self._audio_played_ok or self._actual_audio_source == "none"):
+            tell(self, "音频尚未成功播放，请先点「重播音频」听清后再作答。", "warn")
+            return
+        assist = ASSIST_REVEALED_TEXT if (self._mode() == "verify_listen" and self._sentence_revealed) else ASSIST_NONE
+        audio_source = self._actual_audio_source if self._mode() == "verify_listen" else "none"
+        try:
+            receipt = self.service.answer_ability(
+                self.session["id"],
+                self.current,
+                outcome=outcome,
+                assist_type=assist,
+                audio_source=audio_source,
+                chosen=chosen,
+                desired_retention=self._retention(),
+                leech_threshold=self._leech_limit(),
+            )
+        except ValueError as exc:
+            tell(self, str(exc), "warn")
+            return
+        if receipt.get("conflict"):
+            tell(self, "该题存在冲突记录，未能写入。请撤销或重新开始练习。", "warn")
+            return
+        receipt["chosen"] = chosen
+        receipt["result"] = receipt["outcome"]
+        self.record = receipt
+        self.current["result"] = receipt["outcome"]
         self.phase = "feedback"
         self._render()
 
@@ -488,6 +627,9 @@ class StudyWidget(QWidget):
     def _next(self) -> None:
         self.sentence_player.stop()
         self.record = None
+        self._sentence_revealed = False
+        self._actual_audio_source = "none"
+        self._audio_played_ok = False
         self.phase = "ask"
         self.index += 1
         if self.index >= len(self.items):
@@ -578,7 +720,7 @@ class StudyWidget(QWidget):
             elif self.phase == "feedback":
                 self._next()
             return
-        if text in {"1", "2", "3", "4"} and mode in {"placement", "quiz", "listen"} and self.phase == "ask":
+        if text in {"1", "2", "3", "4"} and mode in {"placement", "quiz", "listen", "verify_read", "verify_listen"} and self.phase == "ask":
             self._choose(int(text) - 1)
             return
         if text in {"1", "2", "3", "4"} and mode == "card" and self.phase == "rate":

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QSize, Qt, QTimer
+from PySide6.QtCore import QAbstractTableModel, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QTextDocument
 from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
@@ -97,40 +97,38 @@ class ClipModel(QAbstractTableModel):
         return values[index.column()]
 
 
-class ListenPage(QWidget):
-    def __init__(self, ctx, navigator):
+class PlaybackPanel(QWidget):
+    """阅读页与文件夹共用播放列表、设备和逐句播放控制。"""
+
+    rowChanged = Signal(int)
+
+    def __init__(self, ctx, *, compact: bool):
         super().__init__()
         self.ctx = ctx
-        self.navigator = navigator
-        self.folder: Path | None = None
+        self.compact = compact
         self.current = -1
         self.rate = 1.0
         self._sliding = False
-        self._restored = False
         self._advancing = False
+        self.model = ClipModel()
         layout = QVBoxLayout(self)
-        layout.addWidget(page_header("语音朗读", "选择包含 MP3 的文件夹，点击列表里的句子开始播放。"))
-        picker = QHBoxLayout()
-        self.folder_edit = QLineEdit()
-        self.folder_edit.setReadOnly(True)
-        self.folder_edit.setPlaceholderText("还没有选择文件夹")
-        choose = QPushButton("选择文件夹")
-        choose.clicked.connect(self._choose)
-        refresh = QPushButton("重新检索")
-        refresh.clicked.connect(self._refresh)
-        picker.addWidget(self.folder_edit, 1)
-        picker.addWidget(choose)
-        picker.addWidget(refresh)
-        layout.addLayout(picker)
+        if compact:
+            layout.setContentsMargins(0, 0, 0, 0)
         player = QFrame()
         player.setObjectName("player")
         player_layout = QVBoxLayout(player)
-        player_layout.setContentsMargins(22, 18, 22, 18)
-        player_layout.setSpacing(12)
+        if compact:
+            player_layout.setContentsMargins(12, 8, 12, 8)
+        else:
+            player_layout.setContentsMargins(22, 18, 22, 18)
+        player_layout.setSpacing(6 if compact else 12)
         self.status = QLabel("选择文件夹后，这里会列出检索到的 MP3。")
         self.status.setWordWrap(True)
         self.status.setObjectName("muted")
         player_layout.addWidget(self.status)
+        options = QWidget()
+        options_layout = QVBoxLayout(options)
+        options_layout.setContentsMargins(0, 0, 0, 0)
         speeds = QHBoxLayout()
         speeds.addWidget(QLabel("倍速"))
         self.rate_group = QButtonGroup(self)
@@ -158,7 +156,7 @@ class ListenPage(QWidget):
         self.playback_options = QBoxLayout(QBoxLayout.TopToBottom)
         self.playback_options.addLayout(speeds)
         self.playback_options.addLayout(device_row, 1)
-        player_layout.addLayout(self.playback_options)
+        options_layout.addLayout(self.playback_options)
         transport = QHBoxLayout()
         previous = QPushButton("上一句")
         self.play_button = QPushButton("播放")
@@ -178,17 +176,32 @@ class ListenPage(QWidget):
         transport.addWidget(self.play_button)
         transport.addWidget(next_button)
         transport.addWidget(stop)
-        transport.addStretch(1)
+        if compact:
+            self.now = QLabel()
+            self.now.setObjectName("muted")
+            transport.addWidget(self.now, 1)
+            more = QPushButton("倍速与设备")
+            more.setCheckable(True)
+            more.setToolTip("调整播放速度和输出设备")
+            more.toggled.connect(options.setVisible)
+            transport.addWidget(more)
+            for button in (previous, next_button, stop, more):
+                button.setObjectName("speedButton")
+        else:
+            transport.addStretch(1)
         player_layout.addLayout(transport)
         modes = QHBoxLayout()
         modes.addWidget(self.auto_next)
         modes.addWidget(self.loop)
-        modes.addStretch(1)
-        player_layout.addLayout(modes)
-        self.now = QLabel("还没有开始朗读。")
-        self.now.setWordWrap(True)
-        self.now.setObjectName("muted")
-        player_layout.addWidget(self.now)
+        player_layout.addWidget(options)
+        options.setVisible(not compact)
+        if not compact:
+            modes.addStretch(1)
+            player_layout.addLayout(modes)
+            self.now = QLabel("还没有开始朗读。")
+            self.now.setWordWrap(True)
+            self.now.setObjectName("muted")
+            player_layout.addWidget(self.now)
         self.sentence = QLabel("选择一行后，这里显示完整英文句子。")
         self.sentence.setObjectName("listenSentence")
         self.sentence.setWordWrap(True)
@@ -197,6 +210,8 @@ class ListenPage(QWidget):
         sentence_font.setPointSize(sentence_font.pointSize() + 3)
         self.sentence.setFont(sentence_font)
         player_layout.addWidget(self.sentence)
+        self.sentence.setVisible(not compact)
+        self.status.setVisible(not compact)
         progress = QHBoxLayout()
         self.elapsed = QLabel("0:00")
         self.slider = QSlider(Qt.Horizontal)
@@ -207,29 +222,13 @@ class ListenPage(QWidget):
         progress.addWidget(self.elapsed)
         progress.addWidget(self.slider, 1)
         progress.addWidget(self.total)
-        player_layout.addLayout(progress)
+        if compact:
+            modes.addSpacing(6)
+            modes.addLayout(progress, 1)
+            player_layout.addLayout(modes)
+        else:
+            player_layout.addLayout(progress)
         layout.addWidget(player)
-        self.model = ClipModel()
-        self.view = QTableView()
-        self.view.setAlternatingRowColors(True)
-        self.view.setShowGrid(False)
-        self.view.setModel(self.model)
-        self.view.setSelectionBehavior(QTableView.SelectRows)
-        self.view.setSelectionMode(QTableView.SingleSelection)
-        self.view.setWordWrap(True)
-        self.view.setTextElideMode(Qt.ElideNone)
-        self.view.setItemDelegateForColumn(1, SentenceDelegate(self.view))
-        self.view.verticalHeader().setVisible(False)
-        header = self.view.horizontalHeader()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        self.view.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.sectionResized.connect(lambda *_args: self.view.resizeRowsToContents())
-        self.view.clicked.connect(self._clicked)
-        self.view.setMinimumHeight(180)
-        layout.addWidget(self.view, 1)
         self.player = ClipPlayer(self)
         self.player.positionChanged.connect(self._position)
         self.player.durationChanged.connect(self._duration)
@@ -245,6 +244,8 @@ class ListenPage(QWidget):
         super().resizeEvent(event)
         direction = QBoxLayout.LeftToRight if event.size().width() >= 840 else QBoxLayout.TopToBottom
         self.playback_options.setDirection(direction)
+        if self.compact:
+            return
         text = self.sentence.text()
         width = self.sentence.width()
         if width < 80 or not text:
@@ -253,58 +254,37 @@ class ListenPage(QWidget):
         if height > 0 and abs(self.sentence.minimumHeight() - height) > 2:
             self.sentence.setMinimumHeight(height)
 
-    def on_show(self) -> None:
-        self._fill_devices()
-        if self._restored:
-            return
-        self._restored = True
-        saved = self.ctx.settings.get("listen_folder", "")
-        if saved and Path(saved).is_dir():
-            self.scan(Path(saved))
-
-    def _choose(self) -> None:
-        start = self.folder_edit.text().strip() or str(Path.home())
-        chosen = QFileDialog.getExistingDirectory(self, "选择要检索的文件夹", start)
-        if chosen:
-            self.open_folder(Path(chosen))
-
-    def open_folder(self, folder: Path) -> None:
-        self._restored = True
-        self.ctx.settings.set("listen_folder", str(folder))
+    def set_rows(self, rows: list[dict]) -> None:
         self._stop()
-        self.scan(folder)
-
-    def _refresh(self) -> None:
-        if self.folder:
-            self.scan(self.folder)
-
-    def scan(self, folder: Path) -> None:
-        self.folder = Path(folder)
-        self.folder_edit.setText(str(self.folder))
-        rows = list_clips(self.folder)
         self.model.set_rows(rows)
         self.current = -1
-        if rows:
-            self.status.setText(f"检索到 {len(rows)} 个 MP3。点击一行开始朗读。")
-        else:
-            self.status.setText("这个文件夹里没有找到 MP3。")
-        self.now.setText("还没有开始朗读。")
-        self._show_sentence("选择一行后，这里显示完整英文句子。")
-        QTimer.singleShot(0, self.view.resizeRowsToContents)
+        self._duration(0)
+        self._position(0)
+        self.now.setText("" if self.compact else "还没有开始朗读。")
+        if self.compact:
+            self.status.hide()
 
-    def _clicked(self, index) -> None:
-        if index.isValid():
-            self.play_row(index.row())
+    def on_leave(self) -> None:
+        self._stop()
+
+    def on_show(self) -> None:
+        self._fill_devices()
+        self._restore_rate()
+        self.loop.setChecked(self.ctx.settings.flag("listen_loop"))
 
     def play_row(self, row: int) -> None:
         if row < 0 or row >= len(self.model.rows):
             return
         item = self.model.rows[row]
         self.current = row
-        self.view.selectRow(row)
-        self.view.scrollTo(self.model.index(row, 0))
+        self.rowChanged.emit(row)
         self._apply_rate()
+        if self.compact:
+            self.status.hide()
         self.player.play_file(str(item["path"]))
+        if self.compact:
+            self.now.setText(f"第 {item['sentence_index'] + 1} 句")
+            return
         text = (item.get("text") or "").strip()
         device_name = self.device.currentText() or "默认设备"
         self.now.setText(f"正在用「{device_name}」朗读：{item['name']}")
@@ -382,7 +362,7 @@ class ListenPage(QWidget):
 
     def _fill_devices(self) -> None:
         current = self.device.currentData()
-        saved = current or self.ctx.settings.get("listen_device", "")
+        saved = self.ctx.settings.get("listen_device", "") or current
         self.device.blockSignals(True)
         self.device.clear()
         chosen = None
@@ -448,6 +428,90 @@ class ListenPage(QWidget):
     def _error(self, message: str) -> None:
         if message:
             self.status.setText(message)
+            self.status.show()
+
+
+class ListenPage(PlaybackPanel):
+    def __init__(self, ctx, navigator):
+        super().__init__(ctx, compact=False)
+        self.folder: Path | None = None
+        self._restored = False
+        layout = self.layout()
+        layout.insertWidget(0, page_header("语音朗读", "选择包含 MP3 的文件夹，点击列表里的句子开始播放。"))
+        picker = QHBoxLayout()
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setReadOnly(True)
+        self.folder_edit.setPlaceholderText("还没有选择文件夹")
+        choose = QPushButton("选择文件夹")
+        choose.clicked.connect(self._choose)
+        refresh = QPushButton("重新检索")
+        refresh.clicked.connect(self._refresh)
+        picker.addWidget(self.folder_edit, 1)
+        picker.addWidget(choose)
+        picker.addWidget(refresh)
+        layout.insertLayout(1, picker)
+        self.view = QTableView()
+        self.view.setAlternatingRowColors(True)
+        self.view.setShowGrid(False)
+        self.view.setModel(self.model)
+        self.view.setSelectionBehavior(QTableView.SelectRows)
+        self.view.setSelectionMode(QTableView.SingleSelection)
+        self.view.setWordWrap(True)
+        self.view.setTextElideMode(Qt.ElideNone)
+        self.view.setItemDelegateForColumn(1, SentenceDelegate(self.view))
+        self.view.verticalHeader().setVisible(False)
+        header = self.view.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.view.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.sectionResized.connect(lambda *_args: self.view.resizeRowsToContents())
+        self.view.clicked.connect(self._clicked)
+        self.view.setMinimumHeight(180)
+        layout.addWidget(self.view, 1)
+        self.rowChanged.connect(self.view.selectRow)
+        self.rowChanged.connect(lambda row: self.view.scrollTo(self.model.index(row, 0)))
+
+    def on_show(self) -> None:
+        super().on_show()
+        if self._restored:
+            return
+        self._restored = True
+        saved = self.ctx.settings.get("listen_folder", "")
+        if saved and Path(saved).is_dir():
+            self.scan(Path(saved))
+
+    def _choose(self) -> None:
+        start = self.folder_edit.text().strip() or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, "选择要检索的文件夹", start)
+        if chosen:
+            self.open_folder(Path(chosen))
+
+    def open_folder(self, folder: Path) -> None:
+        self._restored = True
+        self.ctx.settings.set("listen_folder", str(folder))
+        self.scan(folder)
+
+    def _refresh(self) -> None:
+        if self.folder:
+            self.scan(self.folder)
+
+    def scan(self, folder: Path) -> None:
+        self.folder = Path(folder)
+        self.folder_edit.setText(str(self.folder))
+        rows = list_clips(self.folder)
+        self.set_rows(rows)
+        if rows:
+            self.status.setText(f"检索到 {len(rows)} 个 MP3。点击一行开始朗读。")
+        else:
+            self.status.setText("这个文件夹里没有找到 MP3。")
+        self._show_sentence("选择一行后，这里显示完整英文句子。")
+        QTimer.singleShot(0, self.view.resizeRowsToContents)
+
+    def _clicked(self, index) -> None:
+        if index.isValid():
+            self.play_row(index.row())
 
 
 def _clock(milliseconds: int) -> str:
