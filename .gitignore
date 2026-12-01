@@ -1,3 +1,4 @@
+# Python / Windows legacy & shared ignores
 .venv/
 __pycache__/
 *.py[cod]
@@ -6,12 +7,30 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+*.log
+
+# Large local dictionary & legacy artifacts
 data/ecdict.db
 data/stardict.db
 data/*.zip
+windows/data/ecdict.db
+windows/data/stardict.db
+windows/data/*.zip
+windows/data/ecdict-tmp/
+windows/data/_smoke.db
+windows/data/_smoke.db-*
 frontend/data/ecdict.db
 frontend/data/ecdict-sqlite-*.zip
-data/ecdict-tmp/
-data/_smoke.db
-data/_smoke.db-*
-*.log
+
+# Android / Web / Capacitor ignores
+android/node_modules/
+android/dist/
+android/.vite/
+android/android/.gradle/
+android/android/build/
+android/android/app/build/
+android/android/local.properties
+android/android/.idea/
+android/android/*.iml
+android/android/app/*.keystore
+android/android/app/*.jks

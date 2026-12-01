@@ -4,9 +4,10 @@ Windows 的「设置 → 云同步」使用同一份服务器学习库来比较�
 
 ## 启动同步服务
 
-将同版 WordFlow 源码放到服务器，使用 Python 3.11+ 创建虚拟环境。以下是 Linux 启动示例。用服务管理器保存随机密钥并管理进程。
+将同版 WordFlow 源码放到服务器，进入 `windows/` 目录使用 Python 3.11+ 创建虚拟环境。以下是 Linux 启动示例。用服务管理器保存随机密钥并管理进程。
 
 ```bash
+cd windows
 python3 -m venv .venv
 .venv/bin/python -m pip install 'fsrs>=6.3,<7'
 export WORDFLOW_DB="$HOME/.local/share/wordflow/wordflow.db"

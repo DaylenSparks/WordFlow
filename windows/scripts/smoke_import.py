@@ -16,7 +16,7 @@ def main() -> None:
     dictionary = Dictionary(ROOT / "data" / "ecdict.db")
     store = Store(Path(tempfile.mkdtemp()) / "smoke.db")
     importer = Importer(store, dictionary, ExtractOptions())
-    sample = ROOT.parent / "英语学习" / "talks" / "人生不只是要快乐" / "output" / "ted_english.md"
+    sample = ROOT.parent.parent / "英语学习" / "talks" / "人生不只是要快乐" / "output" / "ted_english.md"
     if not sample.is_file():
         raise SystemExit(f"找不到示例文稿：{sample}")
     result = importer.import_file(sample, kind="article")

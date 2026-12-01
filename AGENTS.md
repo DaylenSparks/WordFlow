@@ -1,11 +1,13 @@
 # WordFlow（词流）开发与 AI 协作指南
 
 > 本文件是所有开发者与 AI 助手（Codex、Antigravity、Cursor 等）进入本仓库的**第一入口**。
-> 产品架构取舍与暂缓项见 [docs/DECISIONS.md](docs/DECISIONS.md)；UI 视觉与布局规范见 [DESIGN.md](DESIGN.md)；面向用户的操作手册见 [使用说明.md](使用说明.md)。
+> 产品架构取舍与暂缓项见 [docs/DECISIONS.md](docs/DECISIONS.md)；Windows UI 视觉与布局规范见 [windows/DESIGN.md](windows/DESIGN.md)；Windows 操作手册见 [windows/使用说明.md](windows/使用说明.md)。
 
 ## 一分钟了解项目
 
-WordFlow 是面向 Windows 的本地离线优先英语学习桌面应用（Python 3.11+、PySide6、SQLite、FSRS-6、faster-whisper、ffmpeg、ECDICT）。启动入口为 `python -m wordflow`（`wordflow/main.py` 创建 `AppContext` 与 `MainWindow`）。
+WordFlow 是双端离线优先英语学习应用，仓库按平台拆分为两个独立应用目录：
+- **`windows/`**：Windows 桌面端（Python 3.11+、PySide6、SQLite、FSRS-6、faster-whisper、ffmpeg、ECDICT），同时承载自托管同步与 MCP 服务入口。启动入口为 `cd windows && python -m wordflow`（`windows/wordflow/main.py` 创建 `AppContext` 与 `MainWindow`）。
+- **`android/`**：Android 手机端（React + TypeScript + Vite + Capacitor），完整对齐 Windows 端核心学习功能与能力模型，构建产物通过 Capacitor 打包为 Android 原生工程。
 
 - **分工边界**：WordFlow 负责**材料管理、原声切片与词义级长期进度**；口语陪练使用独立语音对话；AI 简报继续留在 Dot，不与口语练习混用。
 - **三大核心计划入口**：**MP4 演讲**（`video_talk`，全文 + 完整句原声）、**MP3 对话**（`audio_dialogue`，支持短句 / 完整句 / 相邻句组三档可控切句粒度）与**截图提词**（`screenshot_vocab`，OCR 提取词汇，无语境标待确认）。文章、普通文件、旧 `decks` 与独立音频文件夹保留兼容入口。
@@ -32,7 +34,7 @@ WordFlow 是面向 Windows 的本地离线优先英语学习桌面应用（Pytho
 
 ## 按任务找入口
 
-源码路径相对 `wordflow/`，测试路径相对 `tests/`。先读命中的一行，再沿调用链扩展：
+Windows 端源码路径相对 `windows/wordflow/`，测试路径相对 `windows/tests/`；Android 端位于 `android/src/`。先读命中的一行，再沿调用链扩展：
 
 | 要改什么 | 先读哪里 | 优先验证 |
 | --- | --- | --- |
@@ -44,9 +46,11 @@ WordFlow 是面向 Windows 的本地离线优先英语学习桌面应用（Pytho
 
 ## 开发与验证命令（Windows PowerShell）
 
-在仓库根目录执行：
+Windows 桌面端在 `windows/` 目录执行：
 
 ```powershell
+cd windows
+
 # 准备开发环境
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
@@ -62,6 +66,14 @@ py -3 -m venv .venv
 
 # 3) 全量测试（本机桌面环境）
 .\.venv\Scripts\python.exe -m pytest
+```
+
+Android 手机端在 `android/` 目录执行：
+
+```powershell
+cd android
+npm install
+npm run build
 ```
 
 - `tests/conftest.py` 默认启用 `QT_QPA_PLATFORM=offscreen`；离屏测试通过不代表真实声卡、Windows OCR 语言包或本机 SAPI 语音必然可用：

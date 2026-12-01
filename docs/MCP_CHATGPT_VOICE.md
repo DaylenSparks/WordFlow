@@ -4,24 +4,25 @@ WordFlow 提供词义、例句和学习进度，ChatGPT Live 负责说和听。�
 
 ## 本机启动
 
-在仓库根目录执行。首次体验可先将 WORDFLOW_DATA 和 WORDFLOW_DB 指向自己的测试目录及其中的 wordflow.db，用桌面端初始化并导入一个计划。服务仅打开已有 v7 库。旧计划显示 needs_material_preparation 时，在桌面端打开该计划完成回填，再以新的 request_id 开课。
+在 `windows/` 目录执行。首次体验可先将 WORDFLOW_DATA 和 WORDFLOW_DB 指向自己的测试目录及其中的 wordflow.db，用桌面端初始化并导入一个计划。服务仅打开已有 v7 库。旧计划显示 needs_material_preparation 时，在桌面端打开该计划完成回填，再以新的 request_id 开课。
 
 ~~~powershell
+cd windows
 .\.venv\Scripts\python.exe -m pip install -r requirements-mcp.txt
 .\scripts\run_mcp.ps1 -Transport streamable-http -Port 8765 -ReadOnly
 ~~~
 
 本地地址为 http://127.0.0.1:8765/mcp。只读模式可查计划、熟词和已有课次。需要开课、提交结果或添加熟词时，Ctrl+C 停止服务，去掉 `-ReadOnly` 后重启。HTTP 支持 WORDFLOW_MCP_TOKEN 环境变量或 -Token 参数，客户端在 Authorization 请求头发送 Bearer 加空格和令牌。建议用凭据管理器注入环境变量；裸令牌出现在命令行时可能被历史记录或进程列表记录。无令牌仅允许绑定本机回环，本机其他进程也能访问。
 
-本地 stdio 客户端可使用下列配置。将 cwd 或启动目录设成仓库根目录，也可以像示例一样指定 PYTHONPATH。客户端负责启动子进程，标准输出专用于 MCP。
+本地 stdio 客户端可使用下列配置。将 cwd 或启动目录设成 `windows/` 目录，也可以像示例一样指定 PYTHONPATH。客户端负责启动子进程，标准输出专用于 MCP。
 
 ~~~json
 {
   "mcpServers": {
     "wordflow": {
-      "command": "D:\\github\\WordFlow\\.venv\\Scripts\\python.exe",
+      "command": "D:\\github\\WordFlow\\windows\\.venv\\Scripts\\python.exe",
       "args": ["-m", "wordflow.mcp_server", "--transport", "stdio"],
-      "env": {"PYTHONPATH": "D:\\github\\WordFlow"}
+      "env": {"PYTHONPATH": "D:\\github\\WordFlow\\windows"}
     }
   }
 }
@@ -30,12 +31,13 @@ WordFlow 提供词义、例句和学习进度，ChatGPT Live 负责说和听。�
 ## 用私有隧道连接网页和手机
 
 1. 在 OpenAI Platform 的 tunnel settings 创建或选择隧道，关联实际使用的 ChatGPT 工作区。创建需要 Tunnels Read + Manage，运行需要 Read + Use，工作区还须允许安装私有插件。使用官方发布的 tunnel-client，在本机安全配置运行所需的 CONTROL_PLANE_API_KEY。[官方隧道指南](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
-2. **个人单用户测试优先选 stdio。** 在仓库根目录运行以下命令，把示例 ID 换成自己的。这个配置让隧道直接启动本机服务。只给可信账号使用该隧道与插件；共享给他人也会给对方访问同一学习库的权限。
+2. **个人单用户测试优先选 stdio。** 在 `windows/` 目录运行以下命令，把示例 ID 换成自己的。这个配置让隧道直接启动本机服务。只给可信账号使用该隧道与插件；共享给他人也会给对方访问同一学习库的权限。
 
 ~~~powershell
+cd windows
 $env:PYTHONPATH = (Get-Location).Path
 tunnel-client help quickstart
-tunnel-client init --sample sample_mcp_stdio_local --profile wordflow --tunnel-id tunnel_YOUR_ID --mcp-command "D:\github\WordFlow\.venv\Scripts\python.exe -m wordflow.mcp_server"
+tunnel-client init --sample sample_mcp_stdio_local --profile wordflow --tunnel-id tunnel_YOUR_ID --mcp-command "D:\github\WordFlow\windows\.venv\Scripts\python.exe -m wordflow.mcp_server"
 tunnel-client doctor --profile wordflow --explain
 tunnel-client run --profile wordflow
 ~~~
