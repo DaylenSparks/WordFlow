@@ -26,6 +26,7 @@ frontend/data/ecdict-sqlite-*.zip
 android/node_modules/
 android/dist/
 android/.vite/
+android/*.tsbuildinfo
 android/android/.gradle/
 android/android/build/
 android/android/app/build/
@@ -34,3 +35,5 @@ android/android/.idea/
 android/android/*.iml
 android/android/app/*.keystore
 android/android/app/*.jks
+android/android/app/src/main/assets/public/
+
