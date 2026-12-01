@@ -17,6 +17,9 @@ _ENGLISH = {
 }
 _NO_ENGINE = "无法初始化 Windows 语音引擎。"
 _NO_ENGLISH = "未找到英语语音。请打开 Windows「设置 → 时间和语言 → 语音」，添加英语（美国或英国）语音包后再试。"
+_ASYNC = 1
+_PURGE = 2
+_PLAIN_TEXT = 16
 
 
 class SpeechService:
@@ -77,12 +80,19 @@ class SpeechService:
         if not self.english_voices():
             return False, self.error or _NO_ENGLISH
         try:
-            self._apply_voice()
-            # 1 = 异步，2 = 先停掉上一句，避免连续点击叠在一起。
-            self._voice.Speak(content, 1 | 2)
+            self._apply_voice(self._voice)
+            self._voice.Speak(content, _ASYNC | _PURGE | _PLAIN_TEXT)
             return True, ""
         except Exception as exc:
             return False, f"朗读失败：{exc}"
+
+    def stop(self) -> tuple[bool, str]:
+        if self._voice is not None:
+            try:
+                self._voice.Speak("", _PURGE | _PLAIN_TEXT)
+            except Exception as exc:
+                return False, f"无法停止上一段朗读：{exc}"
+        return True, ""
 
     def synthesize(self, text: str) -> tuple[Path | None, str]:
         """把句子写成 WAV，供播放器按 1 倍或 0.75 倍播放。"""
@@ -98,39 +108,29 @@ class SpeechService:
         os.close(handle)
         path = Path(name)
         stream = None
-        output = None
         try:
             import win32com.client
 
-            self._apply_voice()
-            output = self._voice.AudioOutput
+            # 独立的文件合成声道不会接收正在排队的扬声器朗读。
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            self._apply_voice(voice)
             stream = win32com.client.Dispatch("SAPI.SpFileStream")
             stream.Open(str(path), 3, False)
-            self._voice.AudioOutputStream = stream
-            self._voice.Speak(content, 0)
+            voice.AudioOutputStream = stream
+            voice.Speak(content, _PLAIN_TEXT)
+            stream.Close()
             return path, ""
         except Exception as exc:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return None, f"朗读失败：{exc}"
-        finally:
             if stream is not None:
                 try:
                     stream.Close()
                 except Exception:
                     pass
-            if output is not None and self._voice is not None:
-                try:
-                    self._voice.AudioOutput = output
-                except Exception:
-                    pass
-            if self._voice is not None:
-                try:
-                    self._apply_voice()
-                except Exception:
-                    pass
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None, f"朗读失败：{exc}"
 
     def _load_voices(self) -> None:
         tokens = self._voice.GetVoices()
@@ -153,19 +153,20 @@ class SpeechService:
                     language = "en-US"
             self.voices.append({"id": str(getattr(token, "Id", index)), "name": description, "language": language, "token": token})
 
-    def _apply_voice(self) -> None:
+    def _apply_voice(self, voice) -> None:
         chosen = None
         english = self.english_voices()
-        for voice in english:
-            if voice["language"].lower().startswith(self.pref.lower()):
-                chosen = voice
+        for entry in english:
+            if entry["language"].lower().startswith(self.pref.lower()):
+                chosen = entry
                 break
         if chosen is None and english:
             chosen = english[0]
         if chosen is not None:
-            self._voice.Voice = chosen["token"]
-        self._voice.Rate = self.rate
-        self._voice.Volume = self.volume
+            voice.Voice = chosen["token"]
+        # 以适合跟读的节奏作为应用的默认语速，设置值在此基础上调整。
+        voice.Rate = max(-10, self.rate - 2)
+        voice.Volume = self.volume
 
 
 def _language_name(value: str) -> str:

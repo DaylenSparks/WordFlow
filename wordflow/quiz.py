@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from wordflow.context_pos import guess_pos, pos_matches
@@ -31,6 +32,8 @@ class QuizBuilder:
         senses: list[dict],
         example: str | None,
         forms: list[str] | None = None,
+        fallback_glosses: Iterable[tuple[str, str]] = (),
+        preferred_sense_id: int | None = None,
     ) -> Question | None:
         usable = []
         for sense in senses:
@@ -39,10 +42,13 @@ class QuizBuilder:
                 usable.append((sense, gloss))
         if not usable:
             return None
-        primary_sense, correct = _sense_for_sentence(usable, example, forms or [])
+        preferred = None
+        if preferred_sense_id is not None:
+            preferred = next((pair for pair in usable if pair[0].get("id") == preferred_sense_id), None)
+        primary_sense, correct = preferred or _sense_for_sentence(usable, example, forms or [])
         blocked = forbidden_norms([sense.get("gloss_zh") or "" for sense in senses])
         blocked.add(norm_gloss(correct))
-        distractors = self._distractors(primary_sense.get("pos") or "", blocked, correct)
+        distractors = self._distractors(primary_sense.get("pos") or "", blocked, correct, fallback_glosses)
         if len(distractors) < 3:
             return None
         options = distractors[:3] + [correct]
@@ -59,33 +65,39 @@ class QuizBuilder:
             example=example,
         )
 
-    def _distractors(self, pos: str, blocked: set[str], correct: str) -> list[str]:
-        if not self.dictionary.available:
-            return []
+    def _distractors(self, pos: str, blocked: set[str], correct: str,
+                     fallback_glosses: Iterable[tuple[str, str]]) -> list[str]:
+        fallback = list(fallback_glosses)
+        random.shuffle(fallback)
+
+        def candidates():
+            if self.dictionary and self.dictionary.available:
+                for _ in range(8):
+                    for row in self.dictionary.sample_rows(60):
+                        for sense in _parse_translation(row["translation"] or "", ""):
+                            yield sense.pos, sense.gloss_zh
+            yield from fallback
+
         found: list[str] = []
         seen: set[str] = set()
+        pos = normalize_pos(pos)
         for strict in (True, False):
-            for _ in range(8):
+            for sense_pos, translation in candidates():
+                if strict and pos != normalize_pos(sense_pos):
+                    continue
+                gloss = short_gloss(translation)
+                if not gloss:
+                    continue
+                key = norm_gloss(gloss)
+                if key in seen or conflicts(gloss, blocked):
+                    continue
+                if strict and abs(len(gloss) - len(correct)) > max(8, len(correct)):
+                    continue
+                found.append(gloss)
+                seen.add(key)
+                blocked.update(forbidden_norms([gloss]))
                 if len(found) >= 3:
                     return found
-                for row in self.dictionary.sample_rows(60):
-                    for sense in _parse_translation(row["translation"] or "", ""):
-                        if strict and normalize_pos(pos) != normalize_pos(sense.pos):
-                            continue
-                        gloss = short_gloss(sense.gloss_zh)
-                        if not gloss:
-                            continue
-                        key = norm_gloss(gloss)
-                        if key in seen or conflicts(gloss, blocked):
-                            continue
-                        if strict and abs(len(gloss) - len(correct)) > max(8, len(correct)):
-                            continue
-                        found.append(gloss)
-                        seen.add(key)
-                        blocked = set(blocked)
-                        blocked.update(forbidden_norms([gloss]))
-                        if len(found) >= 3:
-                            return found
         return found
 
 

@@ -359,7 +359,7 @@ class ClipPlayer(QObject):
                 self.io.write(pcm)
         position = int(self.cursor / self.source_rate * 1000) if self.source_rate else 0
         self.positionChanged.emit(min(position, self.duration_ms or position))
-        if self.ended and self.sink.processedUSecs() > 150000:
+        if self.ended and self.sink.state() == QtAudio.State.IdleState:
             self._close_sink()
             self.stateChanged.emit("stopped")
             self.finished.emit()

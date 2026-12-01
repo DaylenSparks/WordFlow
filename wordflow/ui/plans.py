@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, Qt, QUrl
@@ -48,6 +49,8 @@ from wordflow.constants import (
     MP3_GRANULARITY_SENTENCE,
 )
 from wordflow.materials import active_clip_dir, material_folder, resegment_plan_audio, sentence_rows
+from wordflow.store import Store
+from wordflow.sync_audio import audio_key, sync_plan_audio
 from wordflow.talk_clips import SegmentationConfig
 from wordflow.ui.badges import PillBadgeDelegate
 from wordflow.ui.common import card, fill_study_plan_combo, format_phonetic, page_header, section_title, status_text, tell
@@ -219,7 +222,7 @@ class PlanWordsPage(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.title_label = QLabel("计划词典")
+        self.title_label = QLabel("计划单词")
         self.title_label.setObjectName("pageTitle")
         plan_lbl = QLabel("学习计划")
         plan_lbl.setObjectName("muted")
@@ -257,7 +260,7 @@ class PlanWordsPage(QWidget):
         filter_bar = QHBoxLayout()
         filter_bar.setSpacing(8)
         self.view_filter = QComboBox()
-        self.view_filter.setAccessibleName("计划词典筛选")
+        self.view_filter.setAccessibleName("计划单词筛选")
         self._filter_specs = (
             ("all_words", "全部单词"),
             ("to_learn", "本计划待学"),
@@ -340,7 +343,6 @@ class PlanWordsPage(QWidget):
 
     def _reload(self) -> None:
         plan_id = self.plan.currentData()
-        self.title_label.setText("计划词典")
         if plan_id and not self.ctx.store.document_segments(plan_id):
             from wordflow.importer import Importer
 
@@ -379,7 +381,7 @@ class PlanWordsPage(QWidget):
         self.plan.setEnabled((not running) and (plan_id is not None))
         if running:
             self.ai_optimize_button.setText("优化中…")
-            self.ai_optimize_button.setToolTip("正在调用已配置的 AI 模型优化当前计划词典…")
+            self.ai_optimize_button.setToolTip("正在调用已配置的 AI 模型优化当前计划的单词释义和音标…")
         else:
             self.ai_optimize_button.setText("AI 一键优化")
             if is_builtin:
@@ -413,7 +415,7 @@ class PlanWordsPage(QWidget):
             tell(self, str(exc), "warn")
             return
 
-        self.ai_status.setText("正在连接大模型，准备优化当前计划词典…")
+        self.ai_status.setText("正在连接大模型，准备优化当前计划的单词释义和音标…")
         self.ai_status.show()
 
         def job(worker):
@@ -577,6 +579,8 @@ class PlanPage(QWidget):
         self.ctx = ctx
         self.navigator = navigator
         self._reseg_worker: CallWorker | None = None
+        self._audio_worker: CallWorker | None = None
+        self._audio_message: tuple[int, str] | None = None
         self._smart_action_kind = "placement"
 
         # 隐藏同步的 PlanPicker，保持与外部脚本和测试的 API 兼容
@@ -709,11 +713,11 @@ class PlanPage(QWidget):
         self.primary_cta.setMinimumHeight(40)
         self.primary_cta.setCursor(Qt.PointingHandCursor)
         self.primary_cta.clicked.connect(self._run_smart_cta)
-        self.words = QPushButton("计划词典")
+        self.words = QPushButton("查看计划全部单词")
         self.words.setObjectName("secondary")
         self.words.setMinimumHeight(40)
         self.words.setCursor(Qt.PointingHandCursor)
-        self.words.clicked.connect(lambda: self.navigator.open_plan_words(self.plan.currentData()))
+        self.words.clicked.connect(lambda: self.navigator.open_plan_words(self.plan.currentData(), filter_mode="all_words"))
         self.read = QPushButton("阅读原文")
         self.read.setMinimumHeight(40)
         self.read.setCursor(Qt.PointingHandCursor)
@@ -785,6 +789,24 @@ class PlanPage(QWidget):
         self.material_status.setWordWrap(True)
         self.material_status.setObjectName("muted")
         mbox.addWidget(self.material_status)
+
+        self.audio_sync_controls = QWidget()
+        audio_layout = QVBoxLayout(self.audio_sync_controls)
+        audio_layout.setContentsMargins(0, 0, 0, 0)
+        audio_row = QHBoxLayout()
+        self.upload_audio = QPushButton("上传逐句原声")
+        self.download_audio = QPushButton("下载逐句原声")
+        for button, upload in ((self.upload_audio, True), (self.download_audio, False)):
+            button.setObjectName("secondary")
+            button.clicked.connect(lambda _checked=False, direction=upload: self._sync_audio(direction))
+            audio_row.addWidget(button)
+        audio_row.addStretch(1)
+        audio_layout.addLayout(audio_row)
+        self.audio_sync_status = QLabel()
+        self.audio_sync_status.setWordWrap(True)
+        self.audio_sync_status.setObjectName("muted")
+        audio_layout.addWidget(self.audio_sync_status)
+        mbox.addWidget(self.audio_sync_controls)
 
         self.granularity_row = QFrame()
         self.granularity_row.setObjectName("softPanel")
@@ -1068,6 +1090,65 @@ class PlanPage(QWidget):
             if not clips or count < len(clips):
                 message += " · 可点「补齐素材」生成或找回缺项"
             self.material_status.setText(message)
+            self.audio_sync_controls.setVisible(audio_key(mat) is not None)
+            idle = not self.audio_sync_in_progress()
+            self.upload_audio.setEnabled(idle and bool(clips) and count == len(clips))
+            self.download_audio.setEnabled(idle)
+            self._show_audio_status(plan_id)
+
+    def audio_sync_in_progress(self) -> bool:
+        return self._audio_worker is not None
+
+    def _show_audio_status(self, plan_id: int) -> None:
+        text = self._audio_message[1] if self._audio_message and self._audio_message[0] == plan_id else ""
+        self.audio_sync_status.setText(text)
+        self.audio_sync_status.setVisible(bool(text))
+
+    def _sync_audio(self, upload: bool) -> None:
+        plan_id = self._selected()
+        if not plan_id:
+            return
+        url = self.ctx.settings.get("cloud_sync_url", "")
+        token = self.ctx.settings.get("cloud_sync_token", "")
+        if not url or not token:
+            self._audio_message = (plan_id, "请先在「设置 → 云同步」填写地址和密钥，并同步学习进度。")
+            self._show_audio_status(plan_id)
+            return
+        if self.audio_sync_in_progress() or any(w.isRunning() for w in self.navigator.findChildren(CallWorker)):
+            self._audio_message = (plan_id, "有后台任务正在运行，请在任务结束后同步。")
+            self._show_audio_status(plan_id)
+            return
+
+        db_path, data_dir = self.ctx.db_path, self.ctx.data_dir
+
+        def job(_worker):
+            with closing(Store.open_existing(db_path)) as store:
+                return sync_plan_audio(store, data_dir, plan_id, url, token, upload=upload)
+
+        self._audio_message = (plan_id, "正在上传逐句原声…" if upload else "正在下载逐句原声…")
+        self._show_audio_status(plan_id)
+        self.upload_audio.setEnabled(False)
+        self.download_audio.setEnabled(False)
+        worker = CallWorker(job, self)
+        self._audio_worker = worker
+        worker.succeeded.connect(self._audio_done)
+        worker.failed.connect(self._audio_failed)
+        worker.finished.connect(self._audio_stopped)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _audio_done(self, result: tuple[str, int]) -> None:
+        action, count = result
+        message = {"uploaded": f"已上传 {count} 段原声。", "downloaded": f"已下载 {count} 段原声，可以打开原文播放。",
+                   "current": f"本机与云端的 {count} 段原声一致。"}[action]
+        self._audio_message = (self._audio_message[0], message)
+
+    def _audio_failed(self, message: str) -> None:
+        self._audio_message = (self._audio_message[0], f"原声同步失败。{message}")
+
+    def _audio_stopped(self) -> None:
+        self._audio_worker = None
+        self._reload()
 
     def _run_smart_cta(self) -> None:
         if self._smart_action_kind == "review":

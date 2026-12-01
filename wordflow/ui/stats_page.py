@@ -13,6 +13,7 @@ class StatsPage(QWidget):
     def __init__(self, ctx, navigator):
         super().__init__()
         self.ctx = ctx
+        self.navigator = navigator
         layout = QVBoxLayout(self)
         layout.setSpacing(16)
         header = QHBoxLayout()
@@ -25,7 +26,8 @@ class StatsPage(QWidget):
         self.plan.setMinimumWidth(190)
         self.plan.setMaximumWidth(280)
         self.plan.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.plan.currentIndexChanged.connect(self.on_show)
+        self.plan.currentIndexChanged.connect(self._reload)
+        self.plan.activated.connect(lambda: self.navigator.set_active_plan(self.plan.currentData()))
         label.setBuddy(self.plan)
         scope.addWidget(label)
         scope.addWidget(self.plan)
@@ -93,8 +95,11 @@ class StatsPage(QWidget):
         self.details.setDirection(QBoxLayout.LeftToRight if self.width() >= 780 else QBoxLayout.TopToBottom)
 
     def on_show(self) -> None:
+        fill_study_plan_combo(self.plan, self.ctx.store, self.navigator.active_plan_id())
+        self._reload()
+
+    def _reload(self) -> None:
         store = self.ctx.store
-        fill_study_plan_combo(self.plan, store, self.plan.currentData())
         plan_id = self.plan.currentData()
         self.plan.setToolTip(self.plan.currentText())
         counts = store.status_counts(plan_id)

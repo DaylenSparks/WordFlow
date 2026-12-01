@@ -1882,12 +1882,31 @@ class Store(SenseStoreMixin):
         if document_id is None:
             records = self._all("SELECT * FROM daily_stats WHERE day >= ?", (start.isoformat(),))
         else:
-            scope, params = _plan_scope(document_id)
             records = self._all(
-                f"""SELECT day, COUNT(*) AS studied, SUM(correct = 1) AS correct, SUM(correct = 0) AS wrong
-                    FROM review_logs WHERE day >= ? AND rating != 'skip' AND COALESCE(undone, 0) = 0 {scope}
-                    GROUP BY day""",
-                (start.isoformat(), *params),
+                """WITH scope(document_id, start_day) AS (VALUES (?, ?)), attempts AS (
+                    SELECT r.day, r.correct = 1 AS correct, r.correct = 0 AS wrong
+                    FROM review_logs r LEFT JOIN study_sessions s ON s.id = r.session_id CROSS JOIN scope
+                    WHERE r.day >= scope.start_day AND r.rating != 'skip' AND COALESCE(r.undone, 0) = 0
+                      AND (s.document_id = scope.document_id OR (s.document_id IS NULL AND EXISTS (
+                           SELECT 1 FROM word_occurrences w
+                           WHERE w.document_id = scope.document_id AND w.word_id = r.word_id
+                      )))
+                    UNION ALL
+                    SELECT e.day, e.outcome = 'pass' AND e.assist_type = 'none', e.outcome = 'fail'
+                    FROM ability_events e LEFT JOIN study_sessions s ON s.id = e.session_id
+                    LEFT JOIN usage_occurrences o ON o.id = e.occurrence_id CROSS JOIN scope
+                    WHERE e.day >= scope.start_day AND e.undone = 0 AND e.invalidated = 0
+                      AND e.outcome != 'unobserved'
+                      AND (COALESCE(s.document_id, o.document_id) = scope.document_id OR (
+                           s.document_id IS NULL AND o.document_id IS NULL AND EXISTS (
+                               SELECT 1 FROM usage_occurrences u
+                               WHERE u.document_id = scope.document_id AND u.sense_id = e.sense_id
+                           )
+                      ))
+                )
+                SELECT day, COUNT(*) AS studied, SUM(correct) AS correct, SUM(wrong) AS wrong
+                FROM attempts GROUP BY day""",
+                (document_id, start.isoformat()),
             )
         rows = {row["day"]: row for row in records}
         series = []
@@ -1927,7 +1946,13 @@ class Store(SenseStoreMixin):
         )
 
     def placement_trend(self, limit: int = 12, document_id: int | None = None) -> list[dict]:
-        scope, params = _plan_scope(document_id)
+        scope = ""
+        params = ()
+        if document_id is not None:
+            scope = """AND (s.document_id = ? OR (s.document_id IS NULL AND EXISTS (
+                SELECT 1 FROM word_occurrences w WHERE w.document_id = ? AND w.word_id = i.word_id
+            )))"""
+            params = (document_id, document_id)
         rows = self._all(
             f"""SELECT substr(s.finished_at, 6, 5) AS label,
                        ROUND(100.0 * SUM(i.result = 'correct') / COUNT(*), 1) AS accuracy

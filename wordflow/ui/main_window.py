@@ -47,7 +47,7 @@ DWMWA_TEXT_COLOR = 36
 NAV_SECTIONS = (
     ("学习计划", (("plans", "我的计划"), ("import", "导入新计划"))),
     ("练习与复习", (("review", "复习"), ("learn", "新学"), ("placement", "摸底测试"), ("shadowing", "跟读训练"))),
-    ("词库与统计", (("learning", "生词本"), ("studying", "在学本"), ("mastered", "熟词本"), ("plan_words", "计划词典"), ("stats", "学习统计"))),
+    ("词库与统计", (("learning", "生词本"), ("studying", "在学本"), ("mastered", "熟词本"), ("plan_words", "计划单词"), ("stats", "学习统计"))),
     ("AI助教", (("coach", "口语陪练"), ("assistant", "模型接入"))),
 )
 
@@ -103,7 +103,6 @@ class MainWindow(QMainWindow):
         self.plan_filters = {
             key: self.pages[key].document for key in ("review", "learn", "placement", "learning", "studying")
         }
-        self.plan_filters["stats"] = self.pages["stats"].plan
         for combo in self.plan_filters.values():
             combo.activated.connect(lambda _index, picker=combo: self.set_active_plan(picker.currentData()))
 
@@ -355,7 +354,10 @@ class MainWindow(QMainWindow):
         self.set_active_plan(document_id)
         self.go("plan_words")
         if filter_mode:
-            self.pages["plan_words"].set_filter_mode(filter_mode)
+            page = self.pages["plan_words"]
+            if filter_mode == "all_words":
+                page.search.clear()
+            page.set_filter_mode(filter_mode)
 
     def is_current(self, key: str) -> bool:
         return self.current_route == key
@@ -385,7 +387,7 @@ class MainWindow(QMainWindow):
         self.set_active_plan(document_id)
         material = self.ctx.store.get_material(document_id)
         if material and (self.is_current("import") or from_import):
-            if not sentence_rows(material_folder(self.ctx.data_dir, material["pack_path"])):
+            if not sentence_rows(material_folder(self.ctx.data_dir, material["pack_path"]), material.get("active_clip_version") or ""):
                 self.go("plans")
                 self.pages["plans"].select_plan(document_id)
                 return
@@ -505,7 +507,8 @@ class MainWindow(QMainWindow):
             self.tray.showMessage("WordFlow", f"今天有 {data['due_total']} 个单词到了复习时间。", QSystemTrayIcon.Information, 4000)
 
     def closeEvent(self, event) -> None:
-        if self.pages["import"].cancel_on_close():
+        if (self.pages["settings"].sync_in_progress() or self.pages["plans"].audio_sync_in_progress()
+                or self.pages["import"].cancel_on_close()):
             event.ignore()
             return
         try:

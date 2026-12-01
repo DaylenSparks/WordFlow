@@ -38,7 +38,7 @@ def test_placement_can_speak_sentence_at_two_speeds_and_file_the_word(tmp_path: 
     assert "1×" in labels
     assert "0.75×" in labels
     assert "不认识" in labels
-    assert "加入生词本" in labels
+    assert "加入在学本" in labels
     assert "加入熟词本" in labels
     assert widget.sentence_rate_buttons[1.0].isChecked()
     assert widget.speak_sentence.isVisible()
@@ -48,28 +48,32 @@ def test_placement_can_speak_sentence_at_two_speeds_and_file_the_word(tmp_path: 
     wav = tmp_path / "sentence.wav"
     wav.write_bytes(b"RIFF")
     spoken: list[str] = []
+    stopped = []
 
     def synthesize(text: str):
         spoken.append(text)
         return wav, ""
 
     played: list[tuple[str, float]] = []
+    widget.ctx.speech.stop = lambda: (stopped.append(True) or True, "")
     widget.ctx.speech.synthesize = synthesize
     widget.sentence_player.play_file = lambda path: played.append((path, widget.sentence_player.rate))
     widget._choose_sentence_rate(0.75, replay=False)
-    widget._speak_sentence(True)
-    assert spoken == [example]
+    widget.speak_sentence.click()
+    assert spoken == [widget.example.text()] == [example]
     assert played == [(str(wav), 0.75)]
     assert ctx.settings.get("placement_sentence_rate") == "0.75"
 
     widget._choose_sentence_rate(1.0, replay=False)
-    widget._speak_sentence(True)
+    widget.speak_sentence.click()
     assert spoken == [example]
+    assert len(stopped) == 2
     assert played[-1] == (str(wav), 1.0)
 
-    widget._placement("unknown")
-    assert widget.feedback.text().startswith("已加入生词本")
+    widget.extra.itemAt(2).widget().click()
+    assert widget.feedback.text().startswith("已加入在学本")
     assert ctx.store.load_state(widget.current["word_id"]).status == "learning"
+    assert ctx.store.load_state(widget.current["word_id"]).wrong_count == 0
     widget.sentence_player.stop()
     widget.deleteLater()
     ctx.close()
@@ -142,6 +146,7 @@ def test_book_buttons_stay_after_the_answer(tmp_path: Path):
         "The apple is on the bank.",
         "测试",
     )
+    ctx.store.set_study_plan(imported.document_id)
     started = StudyService(ctx.store, ctx.dictionary).start_placement(
         limit=5,
         document_id=imported.document_id,
@@ -152,14 +157,18 @@ def test_book_buttons_stay_after_the_answer(tmp_path: Path):
     widget.show()
     QApplication.instance().processEvents()
     word_id = widget.current["word_id"]
-    assert _extra_labels(widget) == ["不认识", "跳过", "加入生词本", "加入熟词本"]
-    widget._choose(0)
+    assert _extra_labels(widget) == ["不认识", "跳过", "加入在学本", "加入熟词本"]
+    assert word_id in {row["id"] for row in ctx.store.list_new_words(document_id=imported.document_id)[0]}
+    widget._choose(widget.current["options"].index(widget.current["correct_gloss"]))
     QApplication.instance().processEvents()
     assert widget.phase == "feedback"
-    assert _extra_labels(widget) == ["加入生词本", "加入熟词本"]
-    widget._placement("unknown")
-    assert widget.feedback.text().startswith("已加入生词本")
-    assert ctx.store.load_state(word_id).status == "learning"
+    assert _extra_labels(widget) == ["加入在学本", "加入熟词本"]
+    widget.extra.itemAt(0).widget().click()
+    assert widget.feedback.text().startswith("已加入在学本")
+    assert ctx.store.load_state(word_id).status == "reviewing"
+    assert ctx.store.session_items(started["session_id"])[0]["result"] == "correct"
+    assert word_id in {row["id"] for row in ctx.store.list_studying_words()[0]}
+    assert word_id not in {row["id"] for row in ctx.store.list_new_words(document_id=imported.document_id)[0]}
     widget._placement("mastered")
     assert widget.feedback.text().startswith("已加入熟词本")
     assert ctx.store.load_state(word_id).status == "mastered"

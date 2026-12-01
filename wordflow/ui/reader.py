@@ -181,7 +181,7 @@ class ReaderPage(QWidget):
         elif document.get("error_message"):
             self.notice.setText(document["error_message"])
         else:
-            self.notice.setText("点击单词可以查看音标、释义，并加入生词本或熟词本。")
+            self.notice.setText("点击单词可以查看音标、释义，并加入在学本或标为旧版熟词。")
         statuses = self.ctx.store.document_status_map(self.document_id)
         occ_by_seq: dict[int, list[dict]] = {}
         raw_occs = self.ctx.store.document_occurrences(self.document_id) if hasattr(self.ctx.store, "document_occurrences") else []

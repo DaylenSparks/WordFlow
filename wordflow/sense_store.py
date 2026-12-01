@@ -1425,8 +1425,9 @@ class SenseStoreMixin:
         limit: int = 100,
         offset: int = 0,
         include_manual: bool = False,
+        include_headwords: bool = False,
     ) -> tuple[list[dict], int]:
-        """查询全局已验证词义，可选纳入用户自认词义。"""
+        """查询全局已验证词义，可选纳入自认词义和按词头标记的熟词。"""
         membership = "EXISTS (SELECT 1 FROM ability_states a WHERE a.sense_id = ls.id AND a.verified = 1)"
         join = ""
         manual_added_at = "NULL"
@@ -1469,39 +1470,55 @@ class SenseStoreMixin:
             where.append("(w.lemma LIKE ? OR w.display LIKE ? OR ls.usage_en LIKE ? OR ls.gloss_zh LIKE ?)")
             params.extend([like, like, like, like])
 
-        clause = " AND ".join(where)
         order_map = {
-            "alpha": "w.lemma COLLATE NOCASE ASC, ls.created_at ASC",
-            "updated": "max(coalesce(last_activity, ''), coalesce(manual_added_at, '')) DESC, w.lemma COLLATE NOCASE ASC, ls.id ASC",
-            "due": "CASE WHEN next_due IS NULL THEN 1 ELSE 0 END, next_due ASC, w.lemma COLLATE NOCASE ASC",
+            "alpha": "lemma COLLATE NOCASE ASC, created_at ASC",
+            "updated": "max(coalesce(last_activity, ''), coalesce(manual_added_at, '')) DESC, lemma COLLATE NOCASE ASC",
+            "due": "next_due IS NULL, next_due ASC, lemma COLLATE NOCASE ASC",
         }
         order = order_map.get(sort, order_map["updated"])
-        total = int(
-            self.conn.execute(
-                f"SELECT COUNT(*) FROM learning_senses ls JOIN words w ON w.id = ls.word_id {join} WHERE {clause}",
-                tuple(params),
-            ).fetchone()[0]
-        )
-        rows = self._all(
-            f"""
+        select_rows = f"""
             SELECT ls.id AS sense_id, ls.word_id, ls.pos, ls.usage_en, ls.gloss_zh,
                    ls.representative_example, ls.source, {manual_added_at} AS manual_added_at,
-                   w.lemma, w.display, w.phonetic,
+                   w.lemma, w.display, w.phonetic, ls.created_at,
                    (SELECT COUNT(DISTINCT o.document_id) FROM usage_occurrences o WHERE o.sense_id = ls.id) AS plan_count,
                    (SELECT MAX(a.updated_at) FROM ability_states a WHERE a.sense_id = ls.id) AS last_activity,
                    (SELECT MIN(a.next_review_at) FROM ability_states a
                     WHERE a.sense_id = ls.id AND a.next_review_at IS NOT NULL) AS next_due
-            FROM learning_senses ls
-            JOIN words w ON w.id = ls.word_id
-            {join}
-            WHERE {clause}
-            ORDER BY {order}
-            LIMIT ? OFFSET ?
-            """,
+            FROM learning_senses ls JOIN words w ON w.id = ls.word_id {join}
+            WHERE {' AND '.join(where)}
+        """
+        if include_headwords and ability_filter == "all":
+            headwords = ["st.status = 'mastered'"]
+            if include_manual and join:
+                headwords.append("""NOT EXISTS (
+                    SELECT 1 FROM manual_known_senses mk JOIN learning_senses ls ON ls.id = mk.sense_id
+                    WHERE ls.word_id = w.id AND ls.archived = 0
+                )""")
+            if query.strip():
+                headwords.append("""(w.lemma LIKE ? OR w.display LIKE ? OR EXISTS (
+                    SELECT 1 FROM senses se WHERE se.word_id = w.id AND se.gloss_zh LIKE ?
+                ))""")
+                params.extend([like, like, like])
+            select_rows += f"""
+                UNION ALL
+                SELECT NULL, w.id, '', '',
+                       (SELECT se.gloss_zh FROM senses se WHERE se.word_id = w.id
+                        ORDER BY se.is_primary DESC, se.sort_order, se.id LIMIT 1),
+                       '', 'headword', NULL, w.lemma, w.display, w.phonetic, st.updated_at,
+                       (SELECT COUNT(*) FROM documents d WHERE d.study_plan = 1 AND EXISTS (
+                            SELECT 1 FROM word_occurrences o WHERE o.document_id = d.id AND o.word_id = w.id
+                       )), st.updated_at, st.next_review_at
+                FROM learning_states st JOIN words w ON w.id = st.word_id
+                WHERE {' AND '.join(headwords)}
+            """
+        total = self.conn.execute(f"SELECT COUNT(*) FROM ({select_rows})", params).fetchone()[0]
+        rows = self._all(
+            f"SELECT * FROM ({select_rows}) ORDER BY {order}, word_id, sense_id LIMIT ? OFFSET ?",
             (*params, int(limit), int(offset)),
         )
         for row in rows:
-            abilities = self.sense_ability_map(row["sense_id"])
+            row.pop("created_at")
+            abilities = self.sense_ability_map(row["sense_id"]) if row["sense_id"] else {}
             row["abilities"] = abilities
             row["needs_review"] = any(a["needs_review"] for a in abilities.values())
         return rows, total

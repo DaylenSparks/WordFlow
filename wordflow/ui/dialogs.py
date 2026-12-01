@@ -32,8 +32,8 @@ from wordflow.ui.workers import CallWorker
 from wordflow.vocab import add_manual_word, batch_add, save_word_edit
 
 _STATUSES = [
-    ("learning", "学习中（生词本）"),
-    ("reviewing", "复习中（生词本）"),
+    ("learning", "学习中（在学本）"),
+    ("reviewing", "复习中（在学本）"),
     ("mastered", "已掌握（熟词本）"),
     ("pending", "待确认"),
     ("untested", "未测试"),
@@ -473,7 +473,7 @@ class BatchDialog(QDialog):
         self.text = QTextEdit()
         layout.addWidget(self.text)
         self.status = QComboBox()
-        self.status.addItem("加入生词本", "learning")
+        self.status.addItem("加入在学本", "learning")
         self.status.addItem("标记为未测试", "untested")
         layout.addWidget(self.status)
         actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -682,7 +682,7 @@ class LookupDialog(QDialog):
             confirm_btn = QPushButton("确认或更换本句词义")
             confirm_btn.clicked.connect(self._confirm_sense)
             buttons.addWidget(confirm_btn)
-        learn = QPushButton("加入生词本")
+        learn = QPushButton("加入在学本")
         known = QPushButton("旧版标熟")
         learn.clicked.connect(lambda: self._move("learning"))
         known.clicked.connect(lambda: self._move("mastered"))

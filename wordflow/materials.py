@@ -70,12 +70,10 @@ def active_clip_info(folder: Path) -> dict | None:
     return None
 
 
-def active_clip_dir(folder: Path, version_id: str = "") -> Path:
+def active_clip_dir(folder: Path, version_id: str | None = None) -> Path:
     folder = Path(folder)
-    if version_id:
-        candidate = folder / "clip_sets" / version_id
-        if candidate.is_dir():
-            return candidate
+    if version_id is not None:
+        return folder / "clip_sets" / version_id if version_id else folder / "sentences_by_sentence"
     info = active_clip_info(folder)
     if info:
         candidate = folder / info["clip_dir"]
@@ -104,7 +102,7 @@ def has_media_source_cache(folder: Path) -> bool:
         return False
 
 
-def sentence_rows(folder: Path, version_id: str = "") -> list[dict]:
+def sentence_rows(folder: Path, version_id: str | None = None) -> list[dict]:
     clip_dir = active_clip_dir(folder, version_id)
     try:
         rows = json.loads((clip_dir / "index.json").read_text(encoding="utf-8"))

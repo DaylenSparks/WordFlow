@@ -187,6 +187,128 @@ def test_stats_switches_between_scored_and_empty_plans(desktop):
     assert sum(stats.activity.values) == 1
 
 
+def test_plan_selection_refreshes_stats_with_shared_words_and_opens_all_words(desktop):
+    from wordflow.ui.widgets import PlanItemCard
+
+    _, window, ctx = desktop
+    store = ctx.store
+    importer = Importer(store, ctx.dictionary, ExtractOptions())
+    first = importer.import_article("苹果和书", "An apple and a book.").document_id
+    second = importer.import_article("只有苹果", "An apple.").document_id
+    for plan in (first, second):
+        store.set_study_plan(plan)
+    apple = store.get_word_by_lemma("apple")["id"]
+    book = store.get_word_by_lemma("book")["id"]
+    store.move_words_to_mastered([book])
+    study = StudyService(store, ctx.dictionary)
+    for plan, result in ((first, "correct"), (second, "wrong")):
+        session = store.create_session("placement", "quiz", plan, None, [{"word_id": apple}])
+        study.answer(session, store.session_items(session)[0], result=result, rating=None, chosen="苹果")
+    sense = store.create_learning_sense(apple, pos="n", gloss_zh="苹果")
+    session = store.create_session("verify_read", "quiz", first, None, [
+        {"word_id": apple, "learning_sense_id": sense["id"], "ability": "read"},
+    ])
+    item = store.session_items(session)[0]
+    store.record_attempt(sense_id=sense["id"], ability="read", outcome="pass", session_id=session, session_item_id=item["id"])
+
+    for plan, metrics, trend in ((first, ["2", "100.0%", "1"], [100]), (second, ["1", "0.0%", "0"], [0])):
+        window.go("plans")
+        card = next(card for card in window.pages["plans"].findChildren(PlanItemCard) if card.plan_id == plan)
+        card.click()
+        window.go("stats")
+        stats = window.pages["stats"]
+        assert stats.plan.currentData() == plan
+        assert [value.text() for value, _ in stats.metrics] == metrics
+        assert stats.accuracy.values == trend
+
+    window.go("plan_words")
+    words = window.pages["plan_words"]
+    words.set_filter_mode("verified")
+    words.search.setText("找不到这个词")
+    window.go("plans")
+    assert window.pages["plans"].words.text() == "查看计划全部单词"
+    window.pages["plans"].words.click()
+    assert window.is_current("plan_words") and words.plan.currentData() == second
+    assert words.view_filter.currentData() == "all_words" and not words.search.text()
+    assert words.model.rowCount() == len(store.document_words(second))
+
+
+def test_paused_placement_marks_headwords_in_default_known_book(desktop):
+    from PySide6.QtWidgets import QPushButton
+
+    _, window, ctx = desktop
+    ctx.settings.set("auto_speak", "0")
+    store = ctx.store
+    apple = store.ensure_word("apple", "apple", ctx.dictionary.lookup("apple"))
+    book = store.ensure_word("book", "book", ctx.dictionary.lookup("book"))
+    store.move_words_to_mastered([book])
+    session = store.create_session("placement", "quiz", None, None, [
+        {"word_id": apple, "correct": "苹果", "options": ["苹果", "书"]}, {"word_id": book},
+    ])
+    window.go("placement")
+    page = window.pages["placement"]
+    page._mount(session)
+    widget = page.study_widget
+    next(button for button in widget.findChildren(QPushButton) if button.text() == "加入熟词本").click()
+    next(button for button in widget.findChildren(QPushButton) if button.text() == "暂停并退出").click()
+    assert store.get_session(session)["status"] == "active"
+
+    window.go("mastered")
+    known = window.pages["mastered"]
+    assert not known.legacy_mode.isChecked()
+    apple_row, book_row = known.sense_model.rows
+    assert (apple_row["lemma"], apple_row["sense_id"], apple_row["abilities"]) == ("apple", None, {})
+    assert book_row["lemma"] == "book" and book_row["manual_added_at"]
+    known.ability_filter.setCurrentIndex(known.ability_filter.findData("read"))
+    assert known.sense_model.rows == []
+    known.ability_filter.setCurrentIndex(0)
+    known.search.setText("apple")
+    known.timer.stop()
+    known.reload()
+    assert [row["lemma"] for row in known.sense_model.rows] == ["apple"]
+    assert StudyService(store, ctx.dictionary).undo_last(session) is not None
+    known.reload()
+    assert known.sense_model.rows == []
+
+
+def test_placement_report_previews_only_this_session_in_question_order(desktop):
+    _, window, ctx = desktop
+    store = ctx.store
+    importer = Importer(store, ctx.dictionary, ExtractOptions())
+    older = importer.import_article("旧材料", "A book.").document_id
+    book = store.get_word_by_lemma("book")["id"]
+    apple = store.ensure_word("apple", "apple", ctx.dictionary.lookup("apple"))
+    previous_only = store.ensure_word("tree", "tree", ctx.dictionary.lookup("tree"))
+    store.add_occurrence(book, older, "book", 51)
+    assert store.frequency_of(book) == 51
+
+    study = StudyService(store, ctx.dictionary)
+    earlier = store.create_session("placement", "quiz", older, None, [{"word_id": previous_only}])
+    study.answer(earlier, store.session_items(earlier)[0], result="wrong", rating=None, chosen=None)
+    current = store.create_session("placement", "quiz", None, None, [
+        {"word_id": apple, "correct": "苹果"}, {"word_id": book, "correct": "书"},
+    ])
+    first, last = store.session_items(current)
+    study.answer(current, first, result="wrong", rating=None, chosen="书")
+    study.answer(current, last, result="unknown", rating=None, chosen=None)
+
+    window.go("placement")
+    page = window.pages["placement"]
+    page._finished(study.report(current))
+    text = page.report_body.text()
+    assert "错误 1，不认识 1" in text
+    assert "本次待巩固" in text
+    assert text.index("apple  苹果  （答错）") < text.index("book  书  （不认识）")
+    assert "tree" not in text and "51" not in text
+    assert page._learning_ids == [apple, book]
+
+    assert study.undo_last(current) is not None
+    study.answer(current, last, result="correct", rating=None, chosen="书")
+    page._finished(study.report(current))
+    assert "book" not in page.report_body.text()
+    assert page._learning_ids == [apple]
+
+
 def test_restore_resets_only_after_success_and_reloads_practice(desktop, tmp_path, monkeypatch):
     from wordflow.ui import settings_page
 
@@ -221,3 +343,56 @@ def test_restore_resets_only_after_success_and_reloads_practice(desktop, tmp_pat
     connection.save_key.click()
     window.go("import")
     assert window.pages["import"].connection.api_key.text() == "test-key-after-restore"
+
+
+def test_sync_settings_run_in_background_and_restore_local_snapshot(desktop, tmp_path, monkeypatch):
+    from contextlib import closing
+    from threading import Thread
+    from time import monotonic, sleep
+
+    from PySide6.QtWidgets import QPushButton
+
+    from wordflow.store import Store
+    from wordflow.sync_server import create_server
+    from wordflow.ui import settings_page
+
+    app, window, ctx = desktop
+    cloud = tmp_path / "cloud.db"
+    token = "test-wordflow-cloud-settings-42-safe"
+    window.go("settings")
+    page = window.pages["settings"]
+    apple = ctx.store.ensure_word("apple", "apple", ctx.dictionary.lookup("apple"))
+    button = next(btn for btn in page.findChildren(QPushButton) if btn.text() == "同步学习进度")
+
+    def wait_for_sync():
+        deadline = monotonic() + 15
+        while page._sync_worker is not None and monotonic() < deadline:
+            app.processEvents()
+            sleep(0.02)
+        assert page._sync_worker is None
+
+    with create_server(cloud, token, 0) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            page.sync_url.setText(f"http://127.0.0.1:{server.server_port}/sync")
+            page.sync_token.setText(token)
+            button.click()
+            wait_for_sync()
+            assert "已把" in page.sync_status.text()
+            with closing(Store.open_existing(cloud)) as mobile:
+                mobile.move_words_to_mastered([apple])
+            button.click()
+            wait_for_sync()
+            assert "已从云端" in page.sync_status.text()
+            assert ctx.store.load_state(apple).status == "mastered"
+            backup = next(ctx.backup_path.glob("wordflow-before-sync-*.json"))
+            monkeypatch.setattr(settings_page, "confirm", lambda *_args: True)
+            monkeypatch.setattr(settings_page.QFileDialog, "getOpenFileName", lambda *_args: (str(backup), ""))
+            page._restore_sync_snapshot()
+            assert ctx.store.load_state(apple).status != "mastered"
+            assert ctx.settings.get("cloud_sync_token") == token
+            assert "已从学习数据文件恢复" in page.sync_status.text()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)

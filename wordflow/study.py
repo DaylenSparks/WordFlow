@@ -35,6 +35,7 @@ _PLACEMENT_RATING = {
     "correct": RATING_GOOD,
     "wrong": RATING_AGAIN,
     "unknown": RATING_AGAIN,
+    "studying": RATING_AGAIN,
     "skip": "skip",
     "mastered": RATING_MASTERED,
 }
@@ -345,7 +346,7 @@ class StudyService:
         self.store.amend_answer(log_id, word_id, after, rating, flag)
 
     def refile_placement(self, log_id: int, item: dict, result: str, state_before, when: datetime) -> dict:
-        if result not in {"unknown", "mastered"}:
+        if result not in {"unknown", "studying", "mastered"}:
             raise ValueError("无效的摸底结果")
         after = apply_placement(state_before, result, when)
         rating = _PLACEMENT_RATING[result]
@@ -389,8 +390,7 @@ class StudyService:
         wrong_n = counts["wrong"] + counts[OUTCOME_FAIL]
         assisted_n = counts[OUTCOME_ASSISTED]
         graded = correct_n + wrong_n + counts["unknown"] + assisted_n
-        wrong_items = [item for item in items if item["result"] in {"wrong", "unknown", OUTCOME_FAIL, OUTCOME_ASSISTED}]
-        wrong_items.sort(key=lambda item: self.store.frequency_of(item["word_id"]), reverse=True)
+        review_items = [item for item in items if item["result"] in {"wrong", "unknown", OUTCOME_FAIL, OUTCOME_ASSISTED}]
         return {
             "session": session,
             "total": sum(counts.values()),
@@ -398,27 +398,31 @@ class StudyService:
             "wrong": wrong_n,
             "assisted": assisted_n,
             "unknown": counts["unknown"],
+            "studying": counts["studying"],
             "skip": counts["skip"],
             "mastered": counts["mastered"],
             "accuracy": round((correct_n / graded * 100) if graded else 0, 1),
-            "learning_ids": [item["word_id"] for item in wrong_items],
-            "frequent_wrong": [
+            "learning_ids": [item["word_id"] for item in review_items],
+            "review_preview": [
                 {
                     "lemma": item["lemma"],
                     "gloss": item.get("correct_gloss") or "",
-                    "frequency": self.store.frequency_of(item["word_id"]),
+                    "result": item["result"],
                 }
-                for item in wrong_items[:8]
+                for item in review_items[:8]
             ],
         }
 
     def _open(self, kind, mode, ids, limit, document_id, deck_id, require_question: bool) -> dict:
+        question_mode = "quiz" if kind == "placement" else mode
+        document = self.store.get_document(document_id) if ids and document_id and question_mode in {"quiz", "listen"} else None
+        builtin_options = bool(document and document["kind"] == "builtin_plan")
         items = []
         skipped = 0
         for word_id in ids:
             if len(items) >= limit:
                 break
-            question = self._make(word_id, mode if kind != "placement" else "quiz", document_id)
+            question = self._make(word_id, question_mode, document_id, builtin_options=builtin_options)
             if question is None:
                 skipped += 1
                 if require_question:
@@ -442,6 +446,8 @@ class StudyService:
                 message = "当前没有符合条件的单词。"
             elif mode == "cloze":
                 message = "这些单词在你的文章里没有可用例句，没有编造句子。"
+            elif question_mode in {"quiz", "listen"}:
+                message = "这些单词无法凑齐四个互不冲突的中文释义选项。请检查词义或补充本地词典。"
             elif require_question:
                 message = "这些单词缺少可靠的中文释义，无法生成不会产生歧义的题目。请先在生词本里补充释义。"
             else:
@@ -469,7 +475,7 @@ class StudyService:
         forms.extend(str(row["surface"]) for row in self.store.sources_of(word_id))
         return forms
 
-    def _make(self, word_id: int, mode: str, document_id: int | None) -> Question | None:
+    def _make(self, word_id: int, mode: str, document_id: int | None, *, builtin_options: bool = False) -> Question | None:
         senses = self.store.senses_of(word_id)
         examples = self.store.examples_of(word_id, document_id)
         example = examples[0]["sentence"] if examples else None
@@ -481,10 +487,33 @@ class StudyService:
             if not blank or not lemma:
                 return None
             return Question(word_id=word_id, sense_id=None, pos="", correct=lemma, options=[], example=blank)
-        if mode == "listen":
-            return self.quiz.build(word_id=word_id, senses=senses, example=example, forms=self._answer_forms(word_id))
-        if mode in {"quiz", "placement"}:
-            return self.quiz.build(word_id=word_id, senses=senses, example=example, forms=self._answer_forms(word_id))
+        if mode in {"quiz", "placement", "listen"}:
+            forms = self._answer_forms(word_id)
+            preferred_sense_id = None
+            fallback_glosses = ()
+            if builtin_options or (example and forms):
+                from wordflow.basic850_lexicon import BASIC850_LEXICON
+
+                entry = BASIC850_LEXICON.get(forms[0].lower()) if forms else None
+                if entry and example == entry["example"]:
+                    pos, gloss, _ = entry["senses"][0]
+                    preferred_sense_id = next(
+                        (sense["id"] for sense in senses if (sense["pos"], sense["gloss_zh"]) == (pos, gloss)),
+                        None,
+                    )
+                    if preferred_sense_id is None:
+                        # 词头释义已被编辑时，旧的配套例句可能不再对应当前答案。
+                        example = None
+            if builtin_options:
+                target_forms = {form.lower() for form in forms}
+                fallback_glosses = (
+                    (pos, gloss) for lemma, entry in BASIC850_LEXICON.items() if lemma not in target_forms
+                    for pos, gloss, _ in entry["senses"]
+                )
+            return self.quiz.build(
+                word_id=word_id, senses=senses, example=example, forms=forms,
+                fallback_glosses=fallback_glosses, preferred_sense_id=preferred_sense_id,
+            )
         primary = next((sense for sense in senses if sense.get("is_primary")), senses[0] if senses else None)
         gloss = short_gloss(primary["gloss_zh"]) if primary else None
         if mode == "spell" and not gloss:

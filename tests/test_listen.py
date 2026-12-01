@@ -129,6 +129,28 @@ def test_render_pcm_follows_speed_and_stays_in_range():
     assert fast_ended
 
 
+def test_playback_waits_for_buffer_to_drain_before_finishing():
+    from types import SimpleNamespace
+
+    from PySide6.QtMultimedia import QtAudio
+
+    from wordflow.playback import ClipPlayer
+
+    sink = SimpleNamespace(bytesFree=lambda: 1024, state=lambda: QtAudio.State.ActiveState,
+                           processedUSecs=lambda: 2_000_000)
+    finished = []
+    player = SimpleNamespace(_playing=True, sink=sink, io=object(), ended=True, cursor=22050,
+                             source_rate=22050, duration_ms=1000, _close_sink=lambda: None,
+                             positionChanged=SimpleNamespace(emit=lambda _: None),
+                             stateChanged=SimpleNamespace(emit=lambda _: None),
+                             finished=SimpleNamespace(emit=lambda: finished.append(True)))
+    ClipPlayer._tick(player)
+    assert not finished
+    sink.state = lambda: QtAudio.State.IdleState
+    ClipPlayer._tick(player)
+    assert finished == [True]
+
+
 def test_clip_player_reaches_active_device(tmp_path: Path):
     if not EXPERIMENT.is_dir():
         return

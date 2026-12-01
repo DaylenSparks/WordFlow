@@ -11,7 +11,9 @@ from wordflow.builtin_plans import (
 )
 from wordflow.context import AppContext
 from wordflow.dictionary import DictEntry, DictSense
+from wordflow.gloss import conflicts, forbidden_norms, short_gloss
 from wordflow.importer import Importer
+from wordflow.jobs import start_session
 from wordflow.store import Store
 from wordflow.ui.main_window import MainWindow
 
@@ -56,6 +58,37 @@ def test_basic850_without_dictionary_has_complete_plan_and_no_progress(tmp_path)
             assert (row["pos"], row["gloss_zh"], row["usage_en"]) == entry["senses"][0]
             assert row["sample_sentence"] == entry["example"]
         assert store.conn.execute("SELECT count(*) FROM ability_events").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_basic850_placement_uses_builtin_glosses_without_dictionary(tmp_path):
+    db_path = tmp_path / "offline.db"
+    store = Store(db_path)
+    try:
+        doc_id = ensure_default_basic850_plan(store)
+        opened = start_session(db_path, None, "placement", {
+            "limit": 850, "document_id": doc_id, "deck_id": None, "include_pending": True,
+        })
+        assert opened["queued"] == 850 and opened["skipped"] == 0
+        items = store.session_items(opened["session_id"])
+        assert len(items) == 850
+        built_in_glosses = {short_gloss(zh) for entry in BASIC850_LEXICON.values() for _, zh, _ in entry["senses"]}
+        for item in items:
+            options = item["options"]
+            correct = item["correct_gloss"]
+            entry = BASIC850_LEXICON[item["lemma"]]
+            pos, gloss, _ = entry["senses"][0]
+            assert (item["example"], item["prompt_pos"], correct) == (entry["example"], pos, short_gloss(gloss))
+            assert len(set(options)) == 4 and options.count(correct) == 1
+            assert set(options) <= built_in_glosses
+            senses = store.senses_of(item["word_id"])
+            assert correct in {short_gloss(sense["gloss_zh"]) for sense in senses}
+            blocked = forbidden_norms([sense["gloss_zh"] for sense in senses])
+            for option in options:
+                if option != correct:
+                    assert not conflicts(option, blocked)
+                    blocked.update(forbidden_norms([option]))
     finally:
         store.close()
 

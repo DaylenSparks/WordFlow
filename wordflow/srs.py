@@ -146,6 +146,11 @@ def apply_rating(
 
 
 def apply_placement(state: MemoryState, outcome: str, now: datetime) -> MemoryState:
+    if outcome == "studying":
+        nxt = apply_manual_status(state, STATUS_LEARNING, now)
+        nxt.last_review_at = now
+        nxt.interval_days = SHORT_STEP_DAYS
+        return nxt
     nxt = state.copy()
     nxt.last_review_at = now
     nxt.manual_override = 0

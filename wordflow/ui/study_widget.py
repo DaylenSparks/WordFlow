@@ -26,6 +26,7 @@ from wordflow.constants import (
     AUDIO_SOURCE_LABELS,
     AUDIO_SOURCE_ORIGINAL,
     AUDIO_SOURCE_TTS,
+    NEW_WORD_STATUSES,
     OUTCOME_ASSISTED,
     OUTCOME_FAIL,
     OUTCOME_PASS,
@@ -76,7 +77,7 @@ class StudyWidget(QWidget):
         self._audio_played_ok = False
         self.option_buttons: list[QPushButton] = []
         self.sentence_rate = 1.0
-        self._sentence_text = ""
+        self._sentence_cache_key: tuple[str, str, int, int] | None = None
         self._sentence_wav: Path | None = None
         self._tts_files: list[Path] = []
         self.setFocusPolicy(Qt.StrongFocus)
@@ -333,7 +334,7 @@ class StudyWidget(QWidget):
                     self.option_host.addWidget(button)
                     self.option_buttons.append(button)
         if mode == "placement" and self.phase in {"ask", "feedback"}:
-            actions = [("加入生词本", "unknown"), ("加入熟词本", "mastered")]
+            actions = [("加入在学本", "studying"), ("加入熟词本", "mastered")]
             if self.phase == "ask":
                 actions = [("不认识", "unknown"), ("跳过", "skip"), *actions]
             for label, value in actions:
@@ -370,8 +371,8 @@ class StudyWidget(QWidget):
                 scheduled = self._scheduled_text()
                 if result == "correct":
                     self.feedback.setText(f"答对了。{gloss}{scheduled}")
-                elif result == "unknown":
-                    self.feedback.setText(f"已加入生词本。正确答案：{gloss}。{scheduled}")
+                elif result in {"unknown", "studying"}:
+                    self.feedback.setText(f"已加入在学本。正确答案：{gloss}。{scheduled}")
                 elif result == "wrong":
                     chosen = self.record.get("chosen") or ""
                     if mode in {"spell", "cloze"}:
@@ -458,8 +459,7 @@ class StudyWidget(QWidget):
         button = self.sentence_rate_buttons.get(rate)
         if button:
             button.setChecked(True)
-        example = (self.current.get("example") or "").strip() if self.items and 0 <= self.index < len(self.items) else ""
-        if replay and example and example == self._sentence_text and (self.sentence_player._playing or self.sentence_player._paused):
+        if replay:
             self.sentence_player.set_rate(rate)
 
     def _speak_sentence(self, manual: bool) -> bool:
@@ -469,14 +469,21 @@ class StudyWidget(QWidget):
                 tell(self, "这个单词没有实例句子。", "warn")
             return False
         self.sentence_player.stop()
-        if text != self._sentence_text or self._sentence_wav is None or not self._sentence_wav.is_file():
-            path, message = self.ctx.speech.synthesize(text)
+        speech = self.ctx.speech
+        stopped, message = speech.stop()
+        if not stopped:
+            if manual:
+                tell(self, message, "warn")
+            return False
+        cache_key = (text, speech.pref, speech.rate, speech.volume)
+        if cache_key != self._sentence_cache_key or self._sentence_wav is None or not self._sentence_wav.is_file():
+            path, message = speech.synthesize(text)
             if path is None:
                 if manual:
                     tell(self, message, "warn")
                 return False
             self._forget_tts(path)
-            self._sentence_text = text
+            self._sentence_cache_key = cache_key
             self._sentence_wav = path
             self._tts_files.append(path)
         self.sentence_player.rate = self.sentence_rate
@@ -549,6 +556,10 @@ class StudyWidget(QWidget):
             return
         if self.phase == "feedback" and self.record:
             if self.record.get("result") == result:
+                return
+            if result == "studying" and self.record["state_after"].status in NEW_WORD_STATUSES:
+                prefix = "已加入在学本。"
+                self.feedback.setText(prefix + self.feedback.text().removeprefix(prefix))
                 return
             when = self.record["state_after"].last_review_at or now_local()
             payload = self.service.refile_placement(self.record["log_id"], self.current, result, self.record["state_before"], when)

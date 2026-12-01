@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from wordflow.constants import OUTCOME_ASSISTED, OUTCOME_FAIL
 from wordflow.jobs import start_session
 from wordflow.study import StudyService
 from wordflow.ui.common import card, fill_study_plan_combo, page_header, section_title, tell
@@ -37,9 +38,9 @@ class PracticePage(QWidget):
         self.preset_ids: list[int] | None = None
         self.study_widget: StudyWidget | None = None
         titles = {
-            "placement": ("摸底测试", "先判断哪些词已经认识。可以选「不认识」。学习计划中的正确项按句子里的用法选择。答错或不认识会进入生词本，选出答案后仍可以加入生词本或熟词本。"),
+            "placement": ("摸底测试", "先判断哪些词已经认识。学习计划中的正确项按句子里的用法选择。答错或选「不认识」会进入在学本，也可以手动加入在学本或熟词本。"),
             "learn": ("学习新词", "优先学习还没正式学过、掌握程度低、在你的材料里更常见的词。"),
-            "review": ("今日复习", "到期的生词会排在新词前面。答错会缩短间隔，答对会逐渐拉长。"),
+            "review": ("今日复习", "优先复习在学本中到期的词。答错会缩短间隔，答对会逐渐拉长。"),
         }
         layout = QVBoxLayout(self)
         layout.addWidget(page_header(*titles[kind]))
@@ -243,11 +244,12 @@ class PracticePage(QWidget):
         self.report_title = QLabel("本次结果")
         self.report_title.setObjectName("pageTitle")
         self.report_body = QLabel()
+        self.report_body.setTextFormat(Qt.PlainText)
         self.report_body.setWordWrap(True)
         layout.addWidget(self.report_title)
         layout.addWidget(self.report_body)
         row = QHBoxLayout()
-        self.learn_button = QPushButton("学习本次生词")
+        self.learn_button = QPushButton("学习本次错词")
         self.learn_button.setObjectName("primary")
         self.learn_button.clicked.connect(self._learn_wrong)
         back = QPushButton("返回")
@@ -273,7 +275,7 @@ class PracticePage(QWidget):
         if self.kind == "review":
             data = self.ctx.store.dashboard(self.ctx.settings.integer("daily_new_limit", 20))
             self.due_label.setText(
-                f"到期生词 {data['due_learning']} 个，熟词抽查 {data['due_mastered']} 个。"
+                f"在学词到期 {data['due_learning']} 个，熟词抽查 {data['due_mastered']} 个。"
                 "选择某一份学习计划时，只复习那份文档里到期的词。"
             )
             self.count.setValue(self.ctx.settings.integer("review_limit", 50))
@@ -482,14 +484,21 @@ class PracticePage(QWidget):
         lines = [
             f"题目 {report['total']} 道",
             f"正确 {report['correct']}，错误 {report['wrong']}，不认识 {report['unknown']}，跳过 {report['skip']}",
-            f"正确率 {report['accuracy']}%（跳过不计入）",
-            f"标记已掌握 {report['mastered']}，进入生词 {len(self._learning_ids)}",
+            f"正确率 {report['accuracy']}%（按实际作答计算）",
+            f"标记已掌握 {report['mastered']}，待巩固 {len(self._learning_ids)}",
         ]
-        if report["frequent_wrong"]:
+        if report.get("studying"):
+            lines.append(f"直接加入在学本 {report['studying']} 个")
+        preview = report["review_preview"]
+        if preview:
+            labels = {"wrong": "答错", "unknown": "不认识", OUTCOME_FAIL: "答错", OUTCOME_ASSISTED: "借助提示"}
+            heading = "本次待巩固"
+            if len(preview) < len(self._learning_ids):
+                heading += f"（显示前 {len(preview)} 题）"
             lines.append("")
-            lines.append("出现较多的错词：")
-            for item in report["frequent_wrong"]:
-                lines.append(f"· {item['lemma']}  {item['gloss']}  （出现 {item['frequency']} 次）")
+            lines.append(heading)
+            for item in preview:
+                lines.append(f"· {item['lemma']}  {item['gloss']}  （{labels[item['result']]}）")
         self.report_body.setText("\n".join(lines))
         self.learn_button.setVisible(self.kind == "placement" and bool(self._learning_ids))
         self.stack.setCurrentWidget(self.report)

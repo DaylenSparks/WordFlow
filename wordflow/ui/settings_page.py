@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from contextlib import closing
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -16,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QProgressDialog,
     QPushButton,
     QDoubleSpinBox,
     QSlider,
@@ -25,6 +28,11 @@ from PySide6.QtWidgets import (
 )
 
 from wordflow.backup import BackupError, backup_database, maybe_auto_backup, restore_database
+from wordflow.store import Store
+from wordflow.sync import (
+    EMPTY_REVISION, MAX_SNAPSHOT, SyncError, SyncResult, accept_snapshot, capture_snapshot,
+    normalize_endpoint, sync_progress, write_snapshot,
+)
 from wordflow.timeutil import now_local
 from wordflow.ui.common import card, confirm, page_header, section_title, tell
 from wordflow.ui.workers import CallWorker
@@ -36,6 +44,8 @@ class SettingsPage(QWidget):
         super().__init__()
         self.ctx = ctx
         self.navigator = navigator
+        self._sync_worker: CallWorker | None = None
+        self._sync_conflict: SyncResult | None = None
         layout = QVBoxLayout(self)
         layout.setSpacing(14)
         layout.addWidget(page_header("设置", "基础学习不需要登录，也不需要联网。"))
@@ -176,10 +186,59 @@ class SettingsPage(QWidget):
         note.setObjectName("muted")
         data_layout.addWidget(note)
         layout.addWidget(data_card)
+        self._build_cloud_sync(layout)
         layout.addWidget(shortcuts_card)
         layout.addStretch(1)
 
+    def _build_cloud_sync(self, layout) -> None:
+        frame, inner = card()
+        inner.addWidget(section_title("云同步"))
+        note = QLabel("同步三个词本、计划文字、作答记录和复习进度。原始音视频、截图、API 密钥和本机设置保存在当前设备。")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        inner.addWidget(note)
+        fields = QFormLayout()
+        self.sync_url = QLineEdit()
+        self.sync_url.setPlaceholderText("https://你的服务器/sync")
+        self.sync_token = QLineEdit()
+        self.sync_token.setEchoMode(QLineEdit.Password)
+        fields.addRow("服务器同步地址", self.sync_url)
+        fields.addRow("同步密钥", self.sync_token)
+        inner.addLayout(fields)
+        buttons = QHBoxLayout()
+        sync = QPushButton("同步学习进度")
+        sync.setObjectName("primary")
+        sync.clicked.connect(lambda: self._start_sync())
+        export = QPushButton("导出数据文件")
+        export.clicked.connect(self._export_sync_snapshot)
+        restore = QPushButton("从文件恢复")
+        restore.clicked.connect(self._restore_sync_snapshot)
+        buttons.addWidget(sync)
+        buttons.addWidget(export)
+        buttons.addWidget(restore)
+        buttons.addStretch(1)
+        inner.addLayout(buttons)
+        self.sync_status = QLabel()
+        self.sync_status.setWordWrap(True)
+        self.sync_status.setObjectName("muted")
+        inner.addWidget(self.sync_status)
+        self.sync_choices = QWidget()
+        row = QHBoxLayout(self.sync_choices)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.sync_use_local = QPushButton("采用本机进度")
+        self.sync_use_remote = QPushButton("采用云端进度")
+        self.sync_use_local.clicked.connect(lambda: self._resolve_sync("local"))
+        self.sync_use_remote.clicked.connect(lambda: self._resolve_sync("remote"))
+        row.addWidget(self.sync_use_local)
+        row.addWidget(self.sync_use_remote)
+        row.addStretch(1)
+        inner.addWidget(self.sync_choices)
+        self.sync_choices.hide()
+        layout.addWidget(frame)
+
     def on_show(self) -> None:
+        self.sync_url.setText(self.ctx.settings.get("cloud_sync_url", ""))
+        self.sync_token.setText(self.ctx.settings.get("cloud_sync_token", ""))
         self._set_combo(self.theme, self.ctx.settings.get("theme", "light"))
         self.goal.blockSignals(True)
         self.goal.setValue(self.ctx.settings.integer("daily_new_limit", 20))
@@ -309,6 +368,137 @@ class SettingsPage(QWidget):
             tell(self, str(exc), "error")
             return
         tell(self, f"备份已保存到：\n{path}")
+
+    def _export_sync_snapshot(self) -> None:
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "导出学习数据文件", str(self.ctx.backup_path / "wordflow-study.json"), "学习数据 (*.json)"
+        )
+        if path:
+            try:
+                destination = Path(path)
+                if destination.suffix.lower() != ".json" or destination.resolve() == self.ctx.db_path.resolve():
+                    raise SyncError("请选择以 .json 结尾的独立文件。")
+                write_snapshot(destination, capture_snapshot(self.ctx.store))
+            except (OSError, SyncError) as exc:
+                self.sync_status.setText(f"导出失败。{exc}")
+            else:
+                self.sync_status.setText(f"已导出学习数据到 {destination}。")
+
+    def _restore_sync_snapshot(self) -> None:
+        if any(worker.isRunning() for worker in self.navigator.findChildren(CallWorker)):
+            self.sync_status.setText("后台任务仍在运行，请在结束后恢复。")
+            return
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "选择学习数据文件", str(self.ctx.backup_path), "学习数据 (*.json)"
+        )
+        if not path or not confirm(self, "学习数据文件会替换本机的词本和进度。当前进度会先留档。确定恢复吗？"):
+            return
+        store = self.ctx.store
+        try:
+            with Path(path).open("rb") as handle:
+                data = handle.read(MAX_SNAPSHOT + 1)
+            with store.tx():
+                accept_snapshot(store, data, capture_snapshot(store).revision, self.ctx.backup_path)
+                self.ctx.settings.set("cloud_sync_revision", "")
+        except (OSError, SyncError) as exc:
+            self.sync_status.setText(f"恢复失败。{exc}")
+            return
+        self._sync_conflict = None
+        self.sync_choices.hide()
+        self._reload_after_sync()
+        self.sync_status.setText("已从学习数据文件恢复进度。")
+
+    def _resolve_sync(self, choice: str) -> None:
+        conflict = self._sync_conflict
+        if not conflict:
+            return
+        label = "本机进度替换云端进度" if choice == "local" else "云端进度替换本机进度"
+        if confirm(self, f"确定{label}吗？被替换的版本会保留一份学习数据文件。"):
+            self._start_sync(choice, conflict)
+
+    def _start_sync(self, choice: str = "", conflict: SyncResult | None = None) -> None:
+        if any(worker.isRunning() for worker in self.navigator.findChildren(CallWorker)):
+            self.sync_status.setText("后台任务仍在运行，请在结束后同步。")
+            return
+        try:
+            url = normalize_endpoint(self.sync_url.text())
+        except SyncError as exc:
+            self.sync_status.setText(str(exc))
+            return
+        token = self.sync_token.text().strip()
+        settings = self.ctx.settings
+        previous_url = settings.get("cloud_sync_url", "")
+        if previous_url and url != previous_url and token == settings.get("cloud_sync_token", ""):
+            self.sync_token.clear()
+            self.sync_status.setText("服务器地址已更改，请输入该服务器的同步密钥。")
+            return
+        if not token:
+            self.sync_status.setText("请输入同步密钥。")
+            return
+        if choice and url != previous_url:
+            self.sync_choices.hide()
+            self.sync_status.setText("服务器地址已更改，请重新同步。")
+            return
+        with self.ctx.store.tx():
+            if url != previous_url:
+                settings.set("cloud_sync_revision", "")
+            settings.set("cloud_sync_url", url)
+            settings.set("cloud_sync_token", token)
+        self.sync_url.setText(url)
+        self.sync_choices.hide()
+        self.sync_status.setText("正在同步学习进度…")
+        db_path, backup_path = self.ctx.db_path, self.ctx.backup_path
+
+        def run(_worker):
+            with closing(Store.open_existing(db_path)) as store:
+                return sync_progress(store, url, token, backup_path, choice=choice, conflict=conflict)
+
+        progress = QProgressDialog("正在同步学习进度…", "", 0, 0, self)
+        progress.setCancelButton(None)
+        progress.setWindowModality(Qt.ApplicationModal)
+        progress.setWindowFlags(Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
+        progress.setWindowTitle("云同步")
+        progress.setMinimumDuration(0)
+        worker = CallWorker(run, self)
+        self._sync_worker = worker
+        worker.succeeded.connect(self._sync_finished)
+        worker.failed.connect(self._sync_failed)
+        worker.finished.connect(self._sync_stopped)
+        worker.finished.connect(progress.close)
+        worker.finished.connect(progress.deleteLater)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        progress.show()
+        progress.setValue(0)
+
+    def sync_in_progress(self) -> bool:
+        return bool(self._sync_worker and self._sync_worker.isRunning())
+
+    def _sync_stopped(self) -> None:
+        self._sync_worker = None
+
+    def _sync_failed(self, message: str) -> None:
+        self._sync_conflict = None
+        self.sync_status.setText(f"同步失败。{message}")
+
+    def _reload_after_sync(self) -> None:
+        for key in ("placement", "learn", "review"):
+            self.navigator.pages[key].reset_after_restore()
+        self.on_show()
+
+    def _sync_finished(self, result: SyncResult) -> None:
+        self._sync_conflict = result if result.action == "conflict" else None
+        if result.action == "downloaded":
+            self._reload_after_sync()
+        if result.action == "conflict":
+            self.sync_use_local.setVisible(result.local != EMPTY_REVISION)
+            self.sync_use_remote.setVisible(result.remote != EMPTY_REVISION)
+            self.sync_choices.show()
+            message = "本机和云端的数据版本不一致。请选择要采用的进度，另一份会保留为备份。"
+        else:
+            message = {"downloaded": "已从云端同步学习进度。", "uploaded": "已把学习进度上传到云端。",
+                       "current": "本机和云端的学习进度一致。"}[result.action]
+        self.sync_status.setText(message)
 
     def _restore(self) -> None:
         path, _filter = QFileDialog.getOpenFileName(self, "选择备份", str(self.ctx.backup_path), "数据库 (*.db)")

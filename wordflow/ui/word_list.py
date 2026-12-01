@@ -36,7 +36,7 @@ _PAGE_SIZE = 100
 
 
 class VerifiedSenseModel(QAbstractTableModel):
-    """总熟词本（全局已验证词义视图）：每个 learning_sense_id 一行，展示三项能力证据。"""
+    """总熟词本，展示全局熟词义和按词头标记的熟词。"""
 
     HEADERS = ["单词", "词性/用法", "中文辅助", "看拼写", "听声音", "聊天说出", "计划数", "下次复查"]
 
@@ -64,6 +64,11 @@ class VerifiedSenseModel(QAbstractTableModel):
         if not index.isValid() or role not in (Qt.DisplayRole, Qt.ToolTipRole):
             return None
         row = self.rows[index.row()]
+        if not row["sense_id"]:
+            due = (row.get("next_due") or "")[:16].replace("T", " ")
+            values = [row["lemma"], "按词头标记", row.get("gloss_zh") or "待补充",
+                      "—", "—", "—", str(row["plan_count"]), due]
+            return values[index.column()]
         ab = row.get("abilities") or {}
         r_ab = ab.get(ABILITY_READ, {})
         l_ab = ab.get(ABILITY_LISTEN, {})
@@ -195,7 +200,7 @@ class WordListPage(QWidget):
         self.ability_filter = QComboBox()
         self.ability_filter.setAccessibleName("能力筛选")
         for key, label in (
-            ("all", "全部熟词义"),
+            ("all", "全部熟词"),
             (ABILITY_READ, "看拼写已验证"),
             (ABILITY_LISTEN, "听声音已验证"),
             ("listen_original", "原声听懂"),
@@ -247,8 +252,8 @@ class WordListPage(QWidget):
         add.setObjectName("secondary")
         batch = QPushButton("批量添加")
         edit = QPushButton("编辑")
-        self.to_learn_btn = QPushButton("移回生词本" if kind == "studying" else "移入生词本")
-        self.to_studying_btn = QPushButton("移入在学本")
+        self.to_learn_btn = QPushButton("移回生词本")
+        self.to_studying_btn = QPushButton("加入在学本")
         self.to_known_btn = QPushButton("移入熟词本")
         delete = QPushButton("删除")
         delete.setObjectName("dangerGhost")
@@ -327,6 +332,7 @@ class WordListPage(QWidget):
                 limit=_PAGE_SIZE,
                 offset=self.page * _PAGE_SIZE,
                 include_manual=True,
+                include_headwords=True,
             )
             self.total = total
             if self.page and self.page * _PAGE_SIZE >= total:
@@ -343,12 +349,12 @@ class WordListPage(QWidget):
             self.mp_listen.set_value(str(lo_total))
             self.mp_speak.set_value(str(s_total))
             pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
-            self.page_label.setText(f"第 {self.page + 1} / {pages} 页，共 {total} 个熟词义（全局）")
+            self.page_label.setText(f"第 {self.page + 1} / {pages} 页，共 {total} 条熟词记录")
             self.prev.setEnabled(self.page > 0)
             self.next.setEnabled((self.page + 1) * _PAGE_SIZE < total)
             return
 
-        self.to_learn_btn.setVisible(self.kind != "learning")
+        self.to_learn_btn.setVisible(self.kind == "studying")
         self.to_studying_btn.setVisible(self.kind != "studying")
         self.to_known_btn.setVisible(self.kind != "mastered")
         self.view.setModel(self.model)
@@ -449,11 +455,15 @@ class WordListPage(QWidget):
     def _selected_sense_ids(self) -> list[str]:
         if self.view.model() is not self.sense_model:
             return []
-        return [str(self.sense_model.rows[index.row()]["sense_id"]) for index in self.view.selectionModel().selectedRows()]
+        return [self.sense_model.rows[index.row()]["sense_id"] for index in self.view.selectionModel().selectedRows()
+                if self.sense_model.rows[index.row()]["sense_id"]]
 
     def _delete(self) -> None:
         if self.view.model() is self.sense_model:
             sense_ids = self._selected_sense_ids()
+            if len(sense_ids) < len(self.view.selectionModel().selectedRows()):
+                tell(self, "请在「查看旧版按词头记录」中管理按词头标记的熟词。", "warn")
+                return
             if not sense_ids:
                 tell(self, "请先选择要归档的词义。", "warn")
                 return
@@ -484,6 +494,7 @@ class WordListPage(QWidget):
                 limit=100000,
                 offset=0,
                 include_manual=True,
+                include_headwords=True,
             )
             dest = Path(path)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -491,6 +502,7 @@ class WordListPage(QWidget):
                 "sense_id", "lemma", "pos", "usage_en", "gloss_zh",
                 "read_verified", "listen_verified", "listen_audio_source",
                 "speak_verified", "speak_independent_count", "speak_prompted_count", "plan_count", "manual_added",
+                "record_type",
             ]
             with dest.open("w", encoding="utf-8-sig", newline="") as handle:
                 writer = csv.DictWriter(handle, fieldnames=fields)
@@ -512,9 +524,10 @@ class WordListPage(QWidget):
                             "speak_prompted_count": ab.get(ABILITY_SPEAK, {}).get("prompted_count", 0),
                             "plan_count": row.get("plan_count") or 0,
                             "manual_added": int(bool(row.get("manual_added_at"))),
+                            "record_type": "sense" if row["sense_id"] else "headword",
                         }
                     )
-            tell(self, f"已导出 {len(rows)} 个熟词义。")
+            tell(self, f"已导出 {len(rows)} 条熟词记录。")
             return
         if self.kind == "learning":
             rows, _total = self.ctx.store.list_new_words(

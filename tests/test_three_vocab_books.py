@@ -25,7 +25,10 @@ def _call_mcp(server, tool: str, **kwargs) -> dict:
     return json.loads(content[0].text)
 
 
-def test_import_plan_populates_new_words_minus_global_known(tmp_path):
+@pytest.mark.parametrize(("material_kind", "entry_kind"), [
+    ("video", "video_talk"), ("audio", "audio_dialogue"), ("image", "screenshot_vocab"),
+])
+def test_import_plan_populates_new_words_minus_global_known(tmp_path, material_kind, entry_kind):
     dict_path = tmp_path / "dict.db"
     write_dictionary(dict_path)
     ctx = AppContext(db_path=tmp_path / "wordflow.db", dict_path=dict_path)
@@ -41,22 +44,30 @@ def test_import_plan_populates_new_words_minus_global_known(tmp_path):
 
         book_id = ctx.store.ensure_word("book", "book", ctx.dictionary.lookup("book"))
         ctx.store.move_words_to_mastered([book_id])
+        music_id = ctx.store.ensure_word("music", "music", ctx.dictionary.lookup("music"))
+        ctx.store.move_words_to_studying([music_id])
 
         # 导入学习计划（包含已知熟词 apple/bank/book 以及生词 abandon/bridge）
         importer = Importer(ctx.store, ctx.dictionary, ExtractOptions())
-        res = importer.import_article(
-            "Daily Dialogue",
-            "An apple near the bank with a book will abandon the bridge.",
+        res = importer.import_material(
+            "Daily Dialogue", "An apple near the bank with a book will abandon the bridge. Music plays.",
+            "test-three-books", None, material_kind, "packs/test-three-books", entry_kind=entry_kind,
         )
-        ctx.store.set_study_plan(res.document_id, True)
+        assert res.status == "imported" and ctx.store.is_study_plan(res.document_id)
 
         # 导入计划后，生词本应已立即写入当前计划单词并自动扣除总熟词本中的 apple/bank/book
         assert ctx.store._has_new_word_book()
         rows, total = ctx.store.list_new_words(document_id=res.document_id)
         lemmas = {r["lemma"] for r in rows}
-        assert total == len(lemmas)
+        extracted = {r["lemma"] for r in ctx.store.document_words(res.document_id)}
+        excluded = {"apple", "bank", "book", "music"}
+        assert excluded <= extracted
+        assert total == len(lemmas) and lemmas == extracted - excluded
+        inserted_ids = {r[0] for r in ctx.store.conn.execute(
+            "SELECT word_id FROM new_word_book WHERE source_document_id = ?", (res.document_id,),
+        )}
+        assert inserted_ids == {r["id"] for r in rows}
         assert {"abandon", "bridge"}.issubset(lemmas)
-        assert lemmas.isdisjoint({"apple", "bank", "book"})
     finally:
         ctx.close()
 
