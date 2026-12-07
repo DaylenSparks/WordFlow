@@ -170,6 +170,8 @@ def test_pools_and_utf8_budget(library, server):
             store.record_attempt(sense_id=sense["id"], ability="listen", outcome="pass", audio_source="tts")
             store.record_attempt(sense_id=sense["id"], ability="speak", outcome="pass")
     result = call(server, "start_lesson", plan_id=pid)
+    assert "语音提问的背景词取 known_listen_pool" in result["instructions"]
+    assert "主动说出的背景词取 known_speak_pool" in result["instructions"]
     assert result["known_listen_pool"][0]["audio_source"] == "original"
     for pool in ("known_listen_pool", "known_speak_pool"):
         assert result[pool] and not any(r["gloss_zh"] == "银行" for r in result[pool])
@@ -178,6 +180,39 @@ def test_pools_and_utf8_budget(library, server):
     assert first["has_more"] and 0 < first["next_offset"] < 75
     second = call(server, "list_vocab", filter="listen_tts", offset=first["next_offset"])
     assert set(x["sense_id"] for x in first["items"]).isdisjoint(x["sense_id"] for x in second["items"])
+
+
+def test_lesson_uses_headword_book_before_ability_verification(library, server):
+    store, pid, _, finance, shore = library
+    word_id = store.get_learning_sense(finance)["word_id"]
+    store.conn.execute("UPDATE learning_states SET status='mastered' WHERE word_id=?", (word_id,))
+    make_sense(store, "apple", "苹果")
+
+    known = call(server, "list_vocab", scope="global_known")
+    assert known["total"] == store.list_verified_senses(include_manual=True, include_headwords=True)[1] == 1
+    assert known["items"][0]["lemma"] == "bank"
+    assert known["items"][0]["record_type"] == "headword"
+    assert known["items"][0]["sense_id"] is None
+    assert call(server, "list_vocab", scope="global_known", filter="listen")["total"] == 0
+    assert call(server, "list_vocab", scope="global_verified")["total"] == 0
+
+    lesson = call(server, "start_lesson", scope="global", target_limit=1, request_id="known-first")
+    assert lesson["targets"][0]["lemma"] == "bank"
+    assert lesson["targets"][0]["familiarity"] == "headword"
+    assert lesson["known_book_sample"][0]["lemma"] == "bank"
+    assert lesson["pool_counts"]["known_book"] == {"available": 1, "returned": 1}
+    assert lesson["known_listen_pool"] == lesson["known_speak_pool"] == []
+    assert not lesson["targets"][0]["abilities"]["speak"]["verified"]
+    assert call(server, "get_lesson", lesson_id=lesson["lesson_id"])["known_book_sample"] == lesson["known_book_sample"]
+
+    call(server, "add_known_words", items=[{"sense_id": shore}])
+    lesson = call(server, "start_lesson", plan_id=pid, target_limit=1)
+    assert lesson["targets"][0]["sense_id"] == shore
+    assert lesson["targets"][0]["familiarity"] == "sense"
+    lesson = call(server, "start_lesson", plan_id=pid, target_sense_ids=[finance])
+    assert lesson["targets"][0]["sense_id"] == finance
+    assert lesson["targets"][0]["familiarity"] == "unmarked"
+    assert store._one("SELECT count(*) n FROM ability_events")["n"] == 0
 
 
 def test_strict_contract(library, server):

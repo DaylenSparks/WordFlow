@@ -220,6 +220,14 @@ class WordDialog(QDialog):
         source_label.setWordWrap(True)
         footer.addWidget(source_label, 1)
 
+        if self.word_id is not None:
+            for label, book in (("加入在学本", "studying"), ("加入熟词本", "mastered")):
+                button = QPushButton(label)
+                button.setObjectName("secondary")
+                button.setToolTip(f"保存当前修改并{label}")
+                button.clicked.connect(lambda _checked=False, target=book: self._save(book=target))
+                footer.addWidget(button)
+
         cancel_btn = QPushButton("取消")
         cancel_btn.clicked.connect(self.reject)
         save_btn = QPushButton("保存")
@@ -411,22 +419,28 @@ class WordDialog(QDialog):
     def _selected_decks(self) -> list[int]:
         return [deck_id for deck_id, box in self.deck_checks if box.isChecked()]
 
-    def _save(self) -> None:
+    def _save(self, *, book: str | None = None) -> None:
         try:
             senses = self._collect_senses()
-            decks = self._selected_decks() or [self.ctx.store.get_default_deck_id()]
+            store = self.ctx.store
+            decks = self._selected_decks() or [store.get_default_deck_id()]
             if self.word_id:
-                save_word_edit(
-                    self.ctx.store,
-                    self.word_id,
-                    display=self.lemma.text(),
-                    phonetic=self.phonetic.text(),
-                    senses=senses,
-                    notes=self.notes.toPlainText(),
-                    status=self.status.currentData(),
-                    deck_ids=decks,
-                    example=self.example.text(),
-                )
+                with store.tx():
+                    save_word_edit(
+                        store,
+                        self.word_id,
+                        display=self.lemma.text(),
+                        phonetic=self.phonetic.text(),
+                        senses=senses,
+                        notes=self.notes.toPlainText(),
+                        status="" if book else self.status.currentData(),
+                        deck_ids=decks,
+                        example=self.example.text(),
+                    )
+                    if book == "studying":
+                        store.move_words_to_studying([self.word_id])
+                    elif book == "mastered":
+                        store.move_words_to_mastered([self.word_id])
             else:
                 gloss = senses[0] if senses else {"pos": "", "gloss_zh": "", "gloss_en": ""}
                 word_id, _created = add_manual_word(

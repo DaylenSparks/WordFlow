@@ -55,7 +55,7 @@ from wordflow.talk_clips import SegmentationConfig
 from wordflow.ui.badges import PillBadgeDelegate
 from wordflow.ui.common import card, fill_study_plan_combo, format_phonetic, page_header, section_title, status_text, tell
 from wordflow.ui.dialogs import SenseConfirmDialog, WordDialog
-from wordflow.ui.widgets import ActionTile, CircularProgressRing, MetricPill, PlanItemCard
+from wordflow.ui.widgets import VERIFIED_SENSE_HELP, ActionTile, CircularProgressRing, MetricPill, PlanItemCard
 from wordflow.ui.workers import CallWorker
 
 
@@ -699,7 +699,11 @@ class PlanPage(QWidget):
         pills = QHBoxLayout()
         pills.setSpacing(10)
         self.pill_due = MetricPill("今日待复习", "0", tone="blue")
-        self.pill_verified = MetricPill("全局已验证词义", "0", tone="green")
+        self.pill_verified = MetricPill(
+            "全局已验证词义",
+            tone="green",
+            help_text="斜杠左边是本计划已验证的词义数，右边是本计划已匹配的词义总数。\n\n" + VERIFIED_SENSE_HELP,
+        )
         self.pill_pending = MetricPill("待确认词义", "0", tone="violet")
         pills.addWidget(self.pill_due, 1)
         pills.addWidget(self.pill_verified, 1)

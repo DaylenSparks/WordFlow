@@ -9,7 +9,9 @@ import {
   Upload,
   Volume2,
 } from "lucide-react";
-import { BottomSheet, SwitchControl } from "../components/UiPrimitives";
+import { SwitchControl } from "../components/UiPrimitives";
+import { SshSyncSettings } from "../components/SshSyncSettings";
+import { DEVICE_SYNC_URL, hasAndroidTransport, usesDeviceCredentials } from "../lib/syncTransport";
 import { listEnglishVoices, playAudioOrSpeech } from "../lib/audio";
 import { useWordFlow } from "../lib/store";
 
@@ -33,7 +35,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
-  const [conflictInfo, setConflictInfo] = useState<{ remoteRevision: string } | null>(null);
+  const [sshReady, setSshReady] = useState(false);
+  const sshMode = usesDeviceCredentials(state.settings.sync_endpoint);
 
   useEffect(() => {
     const refresh = () => setVoices(listEnglishVoices());
@@ -43,17 +46,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     }
   }, []);
 
-  const handleSync = async (direction: "auto" | "push" | "pull" = "auto") => {
+  const handleSync = async (direction: "auto" | "pull" = "auto") => {
     setSyncBusy(true);
     setSyncMessage("正在连接自托管同步服务...");
-    const res = await syncNow(direction);
-    setSyncBusy(false);
-    setSyncMessage(res.message);
-    if (res.status === "conflict") {
-      setConflictInfo({ remoteRevision: res.remoteRevision || "unknown" });
-    } else {
-      setConflictInfo(null);
+    try {
+      const res = await syncNow(direction);
+      setSyncMessage(res.message);
       showToast(res.message);
+    } catch (error) {
+      setSyncMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSyncBusy(false);
     }
   };
 
@@ -66,7 +69,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     a.download = "wordflow-study.json";
     a.click();
     URL.revokeObjectURL(url);
-    showToast("已导出 wordflow-study.json（可用于双端迁移或备份）。");
+    showToast("已导出安卓学习数据备份。");
   };
 
   const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -255,16 +258,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
           )}
         </div>
         <p className="muted">
-          与 Windows 端共用同一份服务端 <code>wordflow.db</code>（支持 ETag / If-Match 版本冲突保护）。
+          从云端获取计划、词义和学习进度，并回传手机上对云端词义的阅读与听力作答。
         </p>
 
+        {hasAndroidTransport() && <label className="field-group">连接方式
+          <select className="select" disabled={syncBusy} value={sshMode ? "ssh" : "https"}
+            onChange={e => {
+              setSshReady(false);
+              setSyncMessage(null);
+              updateSettings({ sync_endpoint: e.target.value === "ssh" ? DEVICE_SYNC_URL : "", sync_token: "" });
+            }}>
+            <option value="ssh">SSH 密钥（手机直连）</option>
+            <option value="https">自定义 HTTPS</option>
+          </select>
+        </label>}
+        {sshMode ? <SshSyncSettings busy={syncBusy} onReady={setSshReady} /> : <>
         <div className="field-group">
           <label className="field-label">同步接口地址</label>
           <input
             className="input"
             placeholder="https://your-host/sync 或 http://127.0.0.1:18766/sync"
             value={state.settings.sync_endpoint}
-            onChange={(e) => updateSettings({ sync_endpoint: e.target.value })}
+            disabled={syncBusy}
+            onChange={(e) => updateSettings({ sync_endpoint: e.target.value, sync_token: "" })}
           />
         </div>
 
@@ -274,26 +290,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
             type="password"
             className="input"
             placeholder="输入 WORDFLOW_SYNC_TOKEN"
+            disabled={syncBusy}
             value={state.settings.sync_token}
             onChange={(e) => updateSettings({ sync_token: e.target.value })}
           />
         </div>
+        </>}
 
         <div className="btn-row">
           <button
             type="button"
             className="btn btn-primary"
             style={{ flex: 1 }}
-            disabled={syncBusy}
+            disabled={syncBusy || (sshMode && !sshReady)}
             onClick={() => void handleSync("auto")}
           >
-            <RefreshCw size={14} /> 同步上传
+            <RefreshCw size={14} /> 同步学习进度
           </button>
           <button
             type="button"
             className="btn"
             style={{ flex: 1 }}
-            disabled={syncBusy}
+            disabled={syncBusy || (sshMode && !sshReady)}
             onClick={() => void handleSync("pull")}
           >
             <Download size={14} /> 拉取云端
@@ -309,7 +327,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
           <DatabaseBackup size={15} /> 备份、迁移与词典
         </h2>
         <p className="hint">
-          离线内置基础释义 + 已同步词义就绪；完整离线查词可与 Windows 端同步或导入 <code>wordflow-study.json</code>。
+          在安卓设备之间迁移学习数据可导出或导入 <code>wordflow-study.json</code>。
         </p>
 
         <div className="btn-row">
@@ -371,32 +389,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
         ) : null}
       </section>
 
-      {/* 同步冲突选择抽屉 */}
-      <BottomSheet
-        open={Boolean(conflictInfo)}
-        title="检测到云端与本机版本冲突"
-        onClose={() => setConflictInfo(null)}
-      >
-        <div className="banner-warn">
-          <span>
-            两端自上次同步后均有更新（云端版本：{conflictInfo?.remoteRevision}）。WordFlow 不会静默丢弃进度，请手动选择保留版本：
-          </span>
-        </div>
-        <button
-          type="button"
-          className="btn btn-primary btn-full"
-          onClick={() => void handleSync("push")}
-        >
-          以本机为准，覆盖云端（云端自动留历史快照）
-        </button>
-        <button
-          type="button"
-          className="btn btn-full"
-          onClick={() => void handleSync("pull")}
-        >
-          以云端为准，覆盖本机（本机自动留保护快照）
-        </button>
-      </BottomSheet>
     </>
   );
 };

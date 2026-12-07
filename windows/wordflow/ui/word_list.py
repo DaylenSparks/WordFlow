@@ -29,7 +29,7 @@ from wordflow.paths import confusion_path
 from wordflow.ui.badges import PillBadgeDelegate
 from wordflow.ui.common import confirm, fill_study_plan_combo, format_phonetic, page_header, status_text, tell
 from wordflow.ui.dialogs import BatchDialog, WordDialog
-from wordflow.ui.widgets import MetricPill
+from wordflow.ui.widgets import VERIFIED_SENSE_HELP, MetricPill
 from wordflow.vocab import export_csv, move_words
 
 _PAGE_SIZE = 100
@@ -170,7 +170,10 @@ class WordListPage(QWidget):
         mp_row = QHBoxLayout(self.mastered_pills_host)
         mp_row.setContentsMargins(0, 0, 0, 0)
         mp_row.setSpacing(10)
-        self.mp_total = MetricPill("全局已验证词义", "0", tone="default")
+        self.mp_total = MetricPill(
+            "全局已验证词义",
+            help_text="这里显示整个词库中已验证的词义总数，每个词义只计一次。\n\n" + VERIFIED_SENSE_HELP,
+        )
         self.mp_read = MetricPill("看拼写已过", "0", tone="green")
         self.mp_listen = MetricPill("原声听懂", "0", tone="blue")
         self.mp_speak = MetricPill("可独立说出", "0", tone="violet")

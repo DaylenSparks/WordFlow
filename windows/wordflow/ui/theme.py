@@ -449,6 +449,55 @@ def build_qss(mode: str) -> str:
         border: 1px solid {accent_line};
         font-weight: 600;
     }}
+    QPushButton#metricHelp {{
+        background: transparent;
+        border: none;
+        padding: 0px;
+        min-width: 20px;
+        max-width: 20px;
+        min-height: 20px;
+        max-height: 20px;
+    }}
+    QDialog#helpInfoDialog {{
+        background: {canvas};
+    }}
+    QLabel#helpDialogTitle {{
+        font-size: 16px;
+        font-weight: 700;
+        color: {text};
+    }}
+    QFrame#helpLeadCard {{
+        background: {soft};
+        border: 1px solid {accent_line};
+        border-radius: 12px;
+    }}
+    QFrame#helpLeadCard[tone="green"] {{
+        background: {pill_green_bg};
+        border: 1px solid {pill_green_bd};
+    }}
+    QLabel#helpLeadText {{
+        color: {text};
+        font-size: 13px;
+        font-weight: 600;
+    }}
+    QLabel#helpBodyText {{
+        color: {text};
+        font-size: 13px;
+    }}
+    QFrame#helpBulletDot {{
+        background: {primary};
+        border: none;
+        border-radius: 3px;
+    }}
+    QFrame#helpBulletDot[tone="green"] {{
+        background: {ok};
+    }}
+    QFrame#helpDivider {{
+        background: {border};
+        max-height: 1px;
+        min-height: 1px;
+        border: none;
+    }}
     QPushButton#primary {{
         background: {primary};
         color: {accent_text};
@@ -616,6 +665,14 @@ def build_qss(mode: str) -> str:
         outline: none;
     }}
     QComboBox QAbstractItemView::item {{ min-height: 30px; padding: 4px 10px; border-radius: 6px; }}
+    QTextBrowser#readerBrowser[cardMode="true"] {{
+        background: {canvas};
+        border: none;
+        padding: 0px;
+    }}
+    QTextBrowser#readerBrowser[cardMode="true"]:focus {{
+        border: none;
+    }}
     QTableView {{
         background: {card};
         color: {text};

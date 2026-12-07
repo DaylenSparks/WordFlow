@@ -1661,6 +1661,7 @@ class SenseStoreMixin:
         document_id: int | None = None,
         due_only: bool = False,
         sense_ids: list[str] | None = None,
+        prefer_known: bool = False,
     ) -> list[dict]:
         if ability not in ABILITIES:
             raise ValueError(ability)
@@ -1688,18 +1689,43 @@ class SenseStoreMixin:
             where.append("(a.sense_id IS NULL OR a.verified = 0 OR a.needs_review = 1 OR (a.next_review_at IS NOT NULL AND a.next_review_at <= ?))")
             params.append(now_iso)
 
+        familiar_column = ""
+        familiar_order = ""
+        if prefer_known:
+            manual_sense = "0"
+            no_manual_senses_for_word = "1"
+            if self._has_manual_known_senses():
+                manual_sense = "EXISTS (SELECT 1 FROM manual_known_senses mk WHERE mk.sense_id = ls.id)"
+                no_manual_senses_for_word = """NOT EXISTS (
+                    SELECT 1 FROM manual_known_senses mk JOIN learning_senses known ON known.id = mk.sense_id
+                    WHERE known.word_id = ls.word_id AND known.archived = 0
+                )"""
+            familiar_column = f""", CASE
+                WHEN {manual_sense} OR EXISTS (
+                    SELECT 1 FROM ability_states known WHERE known.sense_id = ls.id AND known.verified = 1
+                ) THEN 'sense'
+                WHEN {no_manual_senses_for_word} AND EXISTS (
+                    SELECT 1 FROM learning_states st WHERE st.word_id = ls.word_id AND st.status = 'mastered'
+                ) THEN 'headword'
+                ELSE 'unmarked'
+            END AS familiarity"""
+            if not sense_ids:
+                familiar_order = """CASE WHEN a.needs_review = 1 THEN 0 ELSE 1 END,
+                    CASE familiarity WHEN 'sense' THEN 0 WHEN 'headword' THEN 1 ELSE 2 END,"""
+
         rows = self._all(
             f"""
             SELECT ls.id AS sense_id, ls.word_id, ls.pos, ls.usage_en, ls.gloss_zh,
                    ls.representative_example, w.lemma, w.display, w.phonetic,
                    COALESCE(a.verified, 0) AS verified,
                    COALESCE(a.needs_review, 0) AS needs_review,
-                   a.next_review_at
+                   a.next_review_at{familiar_column}
             FROM learning_senses ls
             JOIN words w ON w.id = ls.word_id
             LEFT JOIN ability_states a ON a.sense_id = ls.id AND a.ability = ?
             WHERE {' AND '.join(where)}
             ORDER BY
+                {familiar_order}
                 CASE WHEN a.needs_review = 1 THEN 0 WHEN a.sense_id IS NULL OR a.verified = 0 THEN 1 ELSE 2 END,
                 CASE WHEN a.next_review_at IS NULL THEN 1 ELSE 0 END,
                 a.next_review_at ASC,
@@ -1718,6 +1744,7 @@ class SenseStoreMixin:
         listen_limit: int = 40,
         speak_limit: int = 30,
         target_sense_ids: list[str] | None = None,
+        prefer_known_targets: bool = False,
     ) -> dict:
         """为语音陪练返回解耦的三组词池：教练听辨背景词、学习者可独立说出背景词、本轮目标词义。"""
         listen_rows = self._all(
@@ -1751,6 +1778,7 @@ class SenseStoreMixin:
             limit=max(1, int(target_limit)),
             document_id=plan_id,
             sense_ids=target_sense_ids,
+            prefer_known=prefer_known_targets,
         )
         for target in targets:
             target["abilities"] = self.sense_ability_map(target["sense_id"])

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -30,10 +30,12 @@ from wordflow.constants import (
     OUTCOME_ASSISTED,
     OUTCOME_FAIL,
     OUTCOME_PASS,
+    PLACEMENT_ALREADY_MASTERED,
     RATING_AGAIN,
     RATING_GOOD,
     RATING_HARD,
     RATING_MASTERED,
+    STATUS_MASTERED,
 )
 from wordflow.gloss import norm_gloss
 from wordflow.playback import ClipPlayer
@@ -66,7 +68,7 @@ class StudyWidget(QWidget):
         self.ctx = ctx
         self.service = StudyService(ctx.store, ctx.dictionary)
         self.session = ctx.store.get_session(session_id)
-        self.items = ctx.store.session_items(session_id)
+        self.items = self._load_items()
         self.index = 0
         while self.index < len(self.items) and self.items[self.index]["result"]:
             self.index += 1
@@ -80,11 +82,23 @@ class StudyWidget(QWidget):
         self._sentence_cache_key: tuple[str, str, int, int] | None = None
         self._sentence_wav: Path | None = None
         self._tts_files: list[Path] = []
+        self._speech_request = ("", False)
+        self._speech_timer = QTimer(self)
+        self._speech_timer.setSingleShot(True)
+        self._speech_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._speech_timer.setInterval(500)
+        self._speech_timer.timeout.connect(self._play_queued_speech)
         self.setFocusPolicy(Qt.StrongFocus)
         self._build()
         self.done = self.index >= len(self.items)
         if not self.done:
             self._render()
+
+    def _load_items(self) -> list[dict]:
+        session_id = self.session["id"]
+        if self.session["kind"] == "placement":
+            self.ctx.store.exclude_mastered_placement_items(session_id)
+        return [item for item in self.ctx.store.session_items(session_id) if item["result"] != PLACEMENT_ALREADY_MASTERED]
 
     def _build(self) -> None:
         shell = QVBoxLayout(self)
@@ -418,6 +432,13 @@ class StudyWidget(QWidget):
         text = self.current["display"] or self.current["lemma"]
         if self._mode() != "placement" and self.phase != "ask" and self.current.get("example"):
             text = self.current["example"]
+        self._speech_request = (text, manual)
+        self._speech_timer.start()
+
+    def _play_queued_speech(self) -> None:
+        if not self.isVisible():
+            return
+        text, manual = self._speech_request
         ok, message = self.ctx.speech.speak(text)
         if manual and not ok:
             tell(self, message, "warn")
@@ -468,6 +489,7 @@ class StudyWidget(QWidget):
             if manual:
                 tell(self, "这个单词没有实例句子。", "warn")
             return False
+        self._speech_timer.stop()
         self.sentence_player.stop()
         speech = self.ctx.speech
         stopped, message = speech.stop()
@@ -636,6 +658,7 @@ class StudyWidget(QWidget):
         self.current["result"] = payload["result"]
 
     def _next(self) -> None:
+        self._speech_timer.stop()
         self.sentence_player.stop()
         self.record = None
         self._sentence_revealed = False
@@ -643,15 +666,24 @@ class StudyWidget(QWidget):
         self._audio_played_ok = False
         self.phase = "ask"
         self.index += 1
+        if self.session["kind"] == "placement":
+            excluded = self.ctx.store.exclude_mastered_placement_items(self.session["id"])
+            if excluded:
+                self.index -= sum(item["id"] in excluded for item in self.items[:self.index])
+                self.items = [item for item in self.items if item["id"] not in excluded]
         if self.index >= len(self.items):
             self.finished.emit(self.service.report(self.session["id"]))
             return
         self._render()
 
     def _edit(self) -> None:
+        self._speech_timer.stop()
         dialog = WordDialog(self.ctx, self.current["word_id"], self)
         if dialog.exec():
             detail = self.ctx.store.word_detail(self.current["word_id"])
+            if self.session["kind"] == "placement" and self.phase == "ask" and detail["state"]["status"] == STATUS_MASTERED:
+                self._next()
+                return
             self.current["senses"] = detail["senses"]
             self.current["phonetic"] = detail["word"]["phonetic"]
             self._render()
@@ -699,8 +731,9 @@ class StudyWidget(QWidget):
         if not result:
             tell(self, "这场练习没有可撤销的作答，或该词已有更新的学习记录。", "warn")
             return
-        self.items = self.ctx.store.session_items(self.session["id"])
+        self._speech_timer.stop()
         self.session = self.ctx.store.get_session(self.session["id"])
+        self.items = self._load_items()
         for index, item in enumerate(self.items):
             if item["word_id"] == result["word_id"] and not item["result"]:
                 self.index = index
@@ -712,6 +745,10 @@ class StudyWidget(QWidget):
             return
         self._render()
         tell(self, f"已撤销 {result['lemma']} 的最近一次作答。", "info")
+
+    def hideEvent(self, event) -> None:
+        self._speech_timer.stop()
+        super().hideEvent(event)
 
     def keyPressEvent(self, event) -> None:
         if event.matches(QKeySequence.Undo) and not self.spell.hasFocus():

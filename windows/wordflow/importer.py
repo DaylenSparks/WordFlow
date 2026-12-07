@@ -44,6 +44,7 @@ class ImportResult:
 class ScanReport:
     files: list[ImportResult] = field(default_factory=list)
     cancelled: bool = False
+    grouped_paths: tuple[str, ...] = ()
 
     def add(self, result: ImportResult) -> None:
         self.files.append(result)

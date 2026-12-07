@@ -7,7 +7,7 @@ import re
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from wordflow.constants import NEW_WORD_STATUSES, STATUS_MASTERED, STATUS_UNTESTED
+from wordflow.constants import NEW_WORD_STATUSES, PLACEMENT_ALREADY_MASTERED, STATUS_MASTERED, STATUS_UNTESTED
 from wordflow.db import connect, migrate
 from wordflow.sense_store import SenseStoreMixin
 from wordflow.srs import MemoryState, state_from_dict, state_to_dict
@@ -1536,6 +1536,31 @@ class Store(SenseStoreMixin):
             item["options"] = json.loads(item["options_json"] or "[]")
             item["senses"] = self.senses_of(item["word_id"])
         return items
+
+    def exclude_mastered_placement_items(self, session_id: int) -> set[int]:
+        """排除排题后已掌握的未答词，保留原有作答、复查安排和题单。"""
+        with self._guard():
+            rows = self.conn.execute(
+                """
+                UPDATE session_items SET result = ?
+                WHERE session_id = ? AND result IS NULL
+                  AND EXISTS (SELECT 1 FROM study_sessions WHERE id = ? AND kind = 'placement' AND status = 'active')
+                  AND word_id IN (SELECT word_id FROM learning_states WHERE status = ?)
+                RETURNING id
+                """,
+                (PLACEMENT_ALREADY_MASTERED, session_id, session_id, STATUS_MASTERED),
+            ).fetchall()
+            if rows:
+                now = to_iso(now_local())
+                self.conn.execute("UPDATE study_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+                self.conn.execute(
+                    """UPDATE study_sessions SET status = 'completed', finished_at = ?
+                       WHERE id = ? AND NOT EXISTS (
+                           SELECT 1 FROM session_items WHERE session_id = ? AND result IS NULL
+                       )""",
+                    (now, session_id, session_id),
+                )
+            return {int(row["id"]) for row in rows}
 
     def save_answer(
         self,

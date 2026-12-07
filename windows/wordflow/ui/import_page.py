@@ -111,7 +111,7 @@ class ImportPage(QWidget):
             (
                 (ENTRY_VIDEO_TALK, "MP4 演讲", "全文转写 + 完整句原声跟读", "video", "#2563EB", "#EFF6FF"),
                 (ENTRY_AUDIO_DIALOGUE, "MP3 对话", "按短句 / 完整句 / 句组可控切分", "audio", "#059669", "#ECFDF5"),
-                (ENTRY_SCREENSHOT_VOCAB, "截图提词", "OCR 提取词汇，无语境标待确认", "image", "#7C3AED", "#F5F3FF"),
+                (ENTRY_SCREENSHOT_VOCAB, "截图提词", "多张截图合并导入，无语境标待确认", "image", "#7C3AED", "#F5F3FF"),
                 ("paste_text", "粘贴英文文本", "直接粘贴英文段落或文章生成计划", "text", "#D97706", "#FFFBEB"),
             )
         ):
@@ -403,7 +403,11 @@ class ImportPage(QWidget):
             try:
                 paths = json.loads(self.ctx.settings.get("unfinished_material_import", "[]"))
                 if isinstance(paths, list):
-                    self.files = [Path(raw) for raw in paths if isinstance(raw, str) and Path(raw).is_file()]
+                    saved = [Path(raw) for raw in paths if isinstance(raw, str) and raw]
+                    if len(saved) > 1 and all(path.suffix.lower() in IMAGE_EXTENSIONS for path in saved):
+                        self.files = saved
+                    else:
+                        self.files = [path for path in saved if path.is_file()]
             except (ValueError, OSError):
                 self.files = []
             if self.files:
@@ -411,12 +415,16 @@ class ImportPage(QWidget):
                 self.status.setText("上次导入尚未完成，点「开始导入」继续。")
 
     def _browse(self) -> None:
+        screenshot = self.entry_kind.currentData() == ENTRY_SCREENSHOT_VOCAB
+        formats = IMAGE_EXTENSIONS if screenshot else IMAGE_EXTENSIONS | MEDIA_EXTENSIONS | {
+            ".txt", ".md", ".markdown", ".docx", ".pdf",
+        }
+        filters = " ".join("*" + ext for ext in sorted(formats))
         paths, _filter = QFileDialog.getOpenFileNames(
             self,
-            "选择要导入的素材",
+            "选择截图（可多选）" if screenshot else "选择要导入的素材",
             "",
-            "学习素材 (*.txt *.md *.markdown *.docx *.pdf " +
-            " ".join("*" + ext for ext in sorted(IMAGE_EXTENSIONS | MEDIA_EXTENSIONS)) + ")",
+            f"{'图片' if screenshot else '学习素材'} ({filters})",
         )
         if not paths:
             return
@@ -431,6 +439,9 @@ class ImportPage(QWidget):
             super().dragEnterEvent(event)
 
     def dropEvent(self, event) -> None:
+        if self.worker and self.worker.isRunning():
+            event.ignore()
+            return
         paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
         paths = [p for p in paths if p.is_file()]
         if paths:
@@ -456,6 +467,7 @@ class ImportPage(QWidget):
         is_paste_text = selected == "paste_text"
         self.drop_zone.setVisible(not is_paste_text)
         self.paste_text_card.setVisible(is_paste_text)
+        self.browse.setText("选择图片（可多选）" if selected == ENTRY_SCREENSHOT_VOCAB else "选择文件")
         has_audio = any(path.suffix.lower() in AUDIO_EXTENSIONS for path in self.files)
         show_granularity = (not is_paste_text) and (selected == ENTRY_AUDIO_DIALOGUE or (not selected and has_audio))
         self.granularity_host.setVisible(show_granularity)
@@ -465,11 +477,14 @@ class ImportPage(QWidget):
     def _show_files(self) -> None:
         self.scan_options.setVisible(any(path.suffix.lower() == ".pdf" for path in self.files))
         self._update_entry_controls()
-        if len(self.files) == 1:
+        if not self.files:
+            shown = "还没有选择文件"
+        elif len(self.files) == 1:
             shown = str(self.files[0])
         else:
             names = [path.name for path in self.files]
-            shown = f"{len(names)} 个文件：" + "、".join(names[:8])
+            label = "张截图，将合并为一个计划" if all(path.suffix.lower() in IMAGE_EXTENSIONS for path in self.files) else "个文件"
+            shown = f"{len(names)} {label}：" + "、".join(names[:8])
             if len(names) > 8:
                 shown += "…"
         self.path_label.setText(shown)
@@ -553,6 +568,12 @@ class ImportPage(QWidget):
         if not self.files:
             tell(self, "请先选择素材或粘贴截图。", "warn")
             return
+        chosen_entry = self.entry_kind.currentData() or None
+        if self.retry_document_id is None and chosen_entry == ENTRY_SCREENSHOT_VOCAB and any(
+            path.suffix.lower() not in IMAGE_EXTENSIONS for path in self.files
+        ):
+            tell(self, "请选择要合并的图片文件。", "warn")
+            return
         self.log.clear()
         self._clear_words()
         self.progress.setValue(0)
@@ -568,7 +589,6 @@ class ImportPage(QWidget):
         pages = self.ctx.settings.integer("ocr_max_pages", 40)
         paths = tuple(self.files)
         retry = self.retry_document_id
-        chosen_entry = self.entry_kind.currentData() or None
         seg_cfg = (
             SegmentationConfig.preset(self.mp3_granularity.currentData())
             if self.mp3_granularity.isVisible()
@@ -616,7 +636,7 @@ class ImportPage(QWidget):
         if not report.files:
             lines.append("没有已完成的素材。")
         if report.cancelled:
-            lines.append("已取消。取消前处理完的文件已经保存。")
+            lines.append("已取消。已完成的内容已经保存。")
         self.log.setPlainText("\n".join(lines))
         self.log.show()
         self.status.setText(
@@ -625,14 +645,18 @@ class ImportPage(QWidget):
         )
         self._fill_documents(report)
         if self.retry_document_id is None:
-            complete = {item.path for item in report.files if item.status != "failed"}
-            unfinished = [str(path) for path in self.files if str(path) not in complete and path.is_file()]
+            if report.grouped_paths:
+                complete = any(item.document_id and item.status != "failed" for item in report.files)
+                unfinished = [] if complete else list(report.grouped_paths)
+            else:
+                complete = {item.path for item in report.files if item.status != "failed"}
+                unfinished = [str(path) for path in self.files if str(path) not in complete and path.is_file()]
             self.ctx.settings.set("unfinished_material_import", json.dumps(unfinished))
         cancelled = report.cancelled or self.close_after_import or (self.worker and self.worker.cancelled())
         material_id = None
         if not cancelled:
             self.progress.setValue(self.progress.maximum())
-            if len(self.files) == 1 and len(report.files) == 1 and report.files[0].status != "failed":
+            if (len(self.files) == 1 or report.grouped_paths) and len(report.files) == 1 and report.files[0].status != "failed":
                 document_id = report.files[0].document_id
                 if document_id and self.ctx.store.get_material(document_id):
                     material_id = document_id

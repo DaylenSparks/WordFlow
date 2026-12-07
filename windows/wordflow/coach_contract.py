@@ -47,6 +47,7 @@ def build_lesson(
     listen_limit: int = 40,
     speak_limit: int = 30,
     target_sense_ids: list[str] | None = None,
+    prefer_known_targets: bool = False,
 ) -> dict:
     """生成课前陪练包，并持久化快照以便课后核验与幂等回写。"""
     pools = store.coach_vocab_pools(
@@ -55,6 +56,7 @@ def build_lesson(
         listen_limit=listen_limit,
         speak_limit=speak_limit,
         target_sense_ids=target_sense_ids,
+        prefer_known_targets=prefer_known_targets,
     )
     doc = store.get_document(plan_id) if plan_id is not None else None
     plan_title = doc["title"] if doc else "全局复习计划"
@@ -80,6 +82,8 @@ def build_lesson(
                 },
             }
         )
+        if "familiarity" in item:
+            targets_payload[-1]["familiarity"] = item["familiarity"]
 
     listen_known = [
         {
@@ -534,7 +538,8 @@ def start_remote_lesson(store, plan_id=None, *, request_id="", scene="", target_
         if plan_id is not None and not store.is_study_plan(plan_id):
             raise LessonError("plan_not_found", "学习计划不存在。")
         snap = build_lesson(store, plan_id, target_limit=target_limit, listen_limit=listen_limit,
-                            speak_limit=speak_limit, target_sense_ids=params["target_sense_ids"])
+                            speak_limit=speak_limit, target_sense_ids=params["target_sense_ids"],
+                            prefer_known_targets=True)
         del snap["prompt_text"]
         for target in snap["targets"]:
             examples = remote_examples(store, target["sense_id"], plan_id, 1)
@@ -555,6 +560,13 @@ def start_remote_lesson(store, plan_id=None, *, request_id="", scene="", target_
                WHERE s.archived=0 AND a.verified=1 AND a.needs_review=0 AND a.ability IN ('listen','speak')
                GROUP BY a.ability"""
         )}
+        known_rows, known_count = store.list_verified_senses(include_manual=True, include_headwords=True, limit=20)
+        snap["known_book_sample"] = [
+            {"lemma": row["lemma"], "pos": row["pos"], "gloss_zh": row["gloss_zh"],
+             "record_type": "sense" if row["sense_id"] else "headword"}
+            for row in known_rows
+        ]
+        snap["pool_counts"]["known_book"] = known_count
         store.conn.execute("UPDATE study_sessions SET lesson_payload_json=? WHERE id=?",
                            (json.dumps(snap, ensure_ascii=False), snap["session_id"]))
         return {**snap, "status": "active", "replayed": False}

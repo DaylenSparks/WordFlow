@@ -4,6 +4,7 @@ const config: CapacitorConfig = {
   appId: "com.wordflow.app",
   appName: "WordFlow 词流",
   webDir: "dist",
+  loggingBehavior: "none",
   android: {
     allowMixedContent: false,
     backgroundColor: "#F6F7FA",

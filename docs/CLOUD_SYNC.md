@@ -38,6 +38,26 @@ ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18766:127.0.0.1:8766 SSH用户�
 
 每份原声包包括该切句版本的 MP3 与播放索引，上限 128 MiB。服务器将原声留在数据库同级的 `sync-media` 目录，学习进度同步单独进行。若重切音频，先同步学习计划，再上传新的切句版本。
 
+## 安卓 App 首次连接
+
+安装新版 APK，打开「设置 → 自托管云同步」，连接方式选「SSH 密钥（手机直连）」。当前个人部署已预填 `root@152.136.236.155:22` 和这台服务器的 ECDSA 主机指纹。App 会在 Android Keystore 中生成本机私钥。复制页面上的**手机公钥**，交给有权限登记设备的管理员。
+
+管理员通过自己原有的 SSH 连接登录服务器，运行以下命令，按提示粘贴手机公钥并按回车。脚本为这把密钥添加专用的 SSH 强制命令，权限仅限手机同步。重复登记同一把公钥会提示已登记。
+
+```sh
+/usr/local/libexec/wordflow-phone-sync --authorize
+```
+
+登记后，在手机点「同步学习进度」。第一次会读取云端的计划、词义和能力进度。之后同一按钮也会回传手机对这些词义的阅读、听力作答及支持的撤销。手机新建的计划、口语课次和媒体文件留在本机。云端学习库为空时，先在 Windows 端上传学习数据。换机、清除应用数据或卸载后重装需要登记新公钥。撤销一台手机的访问权限时，管理员从 `/root/.ssh/authorized_keys` 移除该设备对应的授权行。
+
+**服务器部署**需要运行同版本的 `wordflow.sync_server`。以 root 安装仓库附带的设备命令，确保 SSH 使用 OpenSSH 的 `authorized_keys`，然后重新启动更新后的同步服务。
+
+```sh
+install -D -o root -g root -m 0755 windows/scripts/wordflow-phone-sync /usr/local/libexec/wordflow-phone-sync
+```
+
+设备命令使用 `/etc/wordflow/sync.env` 内的 `WORDFLOW_SYNC_TOKEN` 访问 `127.0.0.1:8766/sync`。此文件应由管理员保护。手机只需连接已有的 SSH 端口；同步令牌保存在服务器。使用其他服务器时，可在「连接设置」修改主机、用户及端口，并从服务器控制台运行 `ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ecdsa_key.pub` 核对后填入 ECDSA P-256 指纹。
+
 ## 连接手机插件
 
 在服务器安装 `requirements-mcp.txt`，根据项目的手机接入步骤配置私有隧道或已认证的插件。MCP 服务的 `WORDFLOW_DB` 必须指向同步服务使用的同一个 `wordflow.db`，并使用自己独立的访问认证。首次从桌面上传后，再通过手机读取词本和提交学习记录。手机的练习会直接写入服务器，另一台电脑下次同步时可获取这些进度。[手机插件接入](MCP_CHATGPT_VOICE.md)

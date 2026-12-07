@@ -1,5 +1,7 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createInitialState } from "../data/seedData";
+import { adjustDay, attemptsBody, decodeCloud, mergeCloud, MOBILE_ACCEPT, pendingAttempts, restoreCloudQueue } from "./cloudProgress";
+import { syncRequest, syncTargetId, usesDeviceCredentials } from "./syncTransport";
 import type {
   AbilityEvent,
   AbilityKind,
@@ -11,6 +13,7 @@ import type {
   CoachPreviewItem,
   CoachPreviewResult,
   CoachResultPayload,
+  CloudLibrary,
   EntryKind,
   IncompleteSession,
   LearningSense,
@@ -40,6 +43,12 @@ function uid(prefix: string): string {
 
 function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+function backupPayload(state: WordFlowState): WordFlowState {
+  return { ...state, backups: [], settings: {
+    ...state.settings, sync_token: "", ai_api_key: "", last_sync_at: null, last_sync_revision: null,
+  } };
 }
 
 function emptyAbility(): AbilityState {
@@ -158,6 +167,7 @@ export interface RecordAttemptInput {
   ability: AbilityKind;
   outcome: AbilityOutcome;
   audio_source?: AudioSource | null;
+  revealed_text?: boolean;
   speak_evidence?: SpeakEvidence | null;
   learner_utterance?: string | null;
   prompt_given?: string | null;
@@ -201,11 +211,9 @@ export interface WordFlowContextValue {
   restoreLocalBackup: (backupId: string) => boolean;
   exportStudyJson: () => string;
   importStudyJson: (raw: string) => { ok: boolean; message: string };
-  syncNow: (direction?: "auto" | "push" | "pull") => Promise<{
-    status: "synced" | "conflict" | "error";
+  syncNow: (direction?: "auto" | "pull") => Promise<{
+    status: "synced" | "error";
     message: string;
-    remoteRevision?: string;
-    remoteData?: WordFlowState;
   }>;
   resetDemoData: () => void;
 }
@@ -213,14 +221,22 @@ export interface WordFlowContextValue {
 const WordFlowContext = createContext<WordFlowContextValue | null>(null);
 
 export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<WordFlowState>(() => loadState());
+  const [state, renderState] = useState<WordFlowState>(() => loadState());
+  const current = useRef(state);
+  const syncing = useRef(false);
   const [toast, setToast] = useState<string | null>(null);
+  const setState = (action: React.SetStateAction<WordFlowState>) => {
+    const next = typeof action === "function" ? action(current.current) : action;
+    current.current = next;
+    renderState(next);
+  };
 
   useEffect(() => {
+    if (current.current !== state) return;
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
-      // ignore quota errors
+      setToast("手机存储空间不足或不可用，请导出备份后再关闭应用。");
     }
   }, [state]);
 
@@ -247,7 +263,8 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const recordAttempt: WordFlowContextValue["recordAttempt"] = (input) => {
-    const key = input.idempotency_key || uid("idem");
+    const eventId = crypto.randomUUID ? `evt-${crypto.randomUUID()}` : uid("evt");
+    const key = input.idempotency_key || `android:${eventId}`;
     const existing = state.events.find((e) => !e.undone && e.idempotency_key === key);
     if (existing) {
       if (existing.sense_id === input.sense_id && existing.ability === input.ability) {
@@ -260,7 +277,6 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return { ok: false, error: "盲听验证必须先成功播放原声或朗读，未获取到有效音源禁止提交。" };
     }
 
-    const eventId = uid("evt");
     const now = new Date().toISOString();
     const newEvent: AbilityEvent = {
       id: eventId,
@@ -270,6 +286,7 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       ability: input.ability,
       outcome: input.outcome,
       audio_source: input.audio_source ?? null,
+      ...(input.ability === "listen" ? { revealed_text: input.revealed_text ?? false } : {}),
       speak_evidence: input.speak_evidence ?? null,
       learner_utterance: input.learner_utterance ?? null,
       prompt_given: input.prompt_given ?? null,
@@ -306,27 +323,16 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
 
       const day = todayKey();
-      const hasToday = prev.daily_stats.some((d) => d.day === day);
-      const nextDaily = hasToday
-        ? prev.daily_stats.map((d) =>
-            d.day === day
-              ? {
-                  ...d,
-                  attempts: d.attempts + 1,
-                  correct: d.correct + (input.outcome === "pass" ? 1 : 0),
-                }
-              : d
-          )
-        : [
-            ...prev.daily_stats.slice(-29),
-            { day, attempts: 1, correct: input.outcome === "pass" ? 1 : 0 },
-          ];
-
+      const correct = input.outcome === "pass" ? 1 : 0;
+      const shared = prev.cloud?.sense_ids.includes(input.sense_id) && input.ability !== "speak";
+      const cloud = prev.cloud && (shared ? {
+        ...prev.cloud,
+        pending_event_ids: [...prev.cloud.pending_event_ids, eventId],
+        device_event_ids: [...prev.cloud.device_event_ids, eventId],
+      } : { ...prev.cloud, local_daily_stats: adjustDay(prev.cloud.local_daily_stats, day, 1, correct) });
       return {
-        ...prev,
-        events: nextEvents,
-        senses: nextSenses,
-        daily_stats: nextDaily,
+        ...prev, cloud, events: nextEvents, senses: nextSenses,
+        daily_stats: adjustDay(prev.daily_stats, day, 1, correct),
       };
     });
 
@@ -341,6 +347,9 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return { ok: false, message: "没有可撤销的最近记录。" };
     }
     const target = active[active.length - 1];
+    if (state.cloud?.event_ids.includes(target.id) && !state.cloud.device_event_ids.includes(target.id)) {
+      return { ok: false, message: "只能在本机撤销本机提交的云端作答。" };
+    }
     setState((prev) => {
       const nextEvents = prev.events.map((e) =>
         e.id === target.id ? { ...e, undone: true } : e
@@ -369,61 +378,51 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       });
       const day = target.created_at.slice(0, 10);
-      const nextDaily = prev.daily_stats.map((d) =>
-        d.day === day
-          ? {
-              ...d,
-              attempts: Math.max(0, d.attempts - 1),
-              correct: Math.max(0, d.correct - (target.outcome === "pass" ? 1 : 0)),
-            }
-          : d
-      );
+      const correct = target.outcome === "pass" ? -1 : 0;
+      const pending = prev.cloud?.pending_event_ids.includes(target.id);
+      const cloud = prev.cloud && (pending || prev.cloud.device_event_ids.includes(target.id) ? {
+        ...prev.cloud, pending_event_ids: [...prev.cloud.pending_event_ids.filter(id => id !== target.id), target.id],
+      } : { ...prev.cloud, local_daily_stats: adjustDay(prev.cloud.local_daily_stats, day, -1, correct) });
       return {
-        ...prev,
-        events: nextEvents,
-        senses: nextSenses,
-        daily_stats: nextDaily,
+        ...prev, cloud, events: nextEvents, senses: nextSenses,
+        daily_stats: adjustDay(prev.daily_stats, day, -1, correct),
       };
     });
     return { ok: true, message: "已回滚该能力的最后一条作答，并重算掌握状态与日统计。" };
   };
 
-  const editSenseInPlace: WordFlowContextValue["editSenseInPlace"] = (senseId, patch) => {
-    setState((prev) => ({
+  const patchSense = (senseId: string, patch: CloudLibrary["sense_edits"][string]) => {
+    setState(prev => ({
       ...prev,
-      senses: prev.senses.map((s) => (s.id === senseId ? { ...s, ...patch } : s)),
+      cloud: prev.cloud?.sense_ids.includes(senseId) ? {
+        ...prev.cloud, sense_edits: { ...prev.cloud.sense_edits, [senseId]: { ...prev.cloud.sense_edits[senseId], ...patch } },
+      } : prev.cloud,
+      senses: prev.senses.map(s => s.id === senseId ? { ...s, ...patch } : s),
     }));
+  };
+
+  const editSenseInPlace: WordFlowContextValue["editSenseInPlace"] = (senseId, patch) => {
+    patchSense(senseId, patch);
     showToast("已原地更新词义释义，历史能力进度完整保留。");
   };
 
   const moveSenseBook: WordFlowContextValue["moveSenseBook"] = (senseId, book, manualKnown) => {
-    setState((prev) => ({
-      ...prev,
-      senses: prev.senses.map((s) =>
-        s.id === senseId
-          ? {
-              ...s,
-              book,
-              archived: false,
-              manual_known: manualKnown !== undefined ? manualKnown : book === "mastered" ? true : s.manual_known,
-            }
-          : s
-      ),
-    }));
+    const known = manualKnown ?? (book === "mastered" ? true : state.senses.find(s => s.id === senseId)?.manual_known);
+    patchSense(senseId, { book, archived: false, manual_known: known });
   };
 
   const archiveSenseOnly: WordFlowContextValue["archiveSenseOnly"] = (senseId) => {
     // 红线：仅归档/移除当前 learning_senses.id，绝不连带删除同词头其他义项！
-    setState((prev) => ({
-      ...prev,
-      senses: prev.senses.map((s) =>
-        s.id === senseId ? { ...s, archived: true, manual_known: false } : s
-      ),
-    }));
+    patchSense(senseId, { archived: true, manual_known: false });
     showToast("已归档该词义，同词头的其他义项未受影响。");
   };
 
   const confirmOccurrence: WordFlowContextValue["confirmOccurrence"] = (occurrenceId, payload) => {
+    const planId = state.occurrences.find(o => o.id === occurrenceId)?.plan_id;
+    if (planId && state.cloud?.plan_ids.includes(planId)) {
+      showToast("请在 Windows 端确认云端原句的词义，再同步到手机。");
+      return;
+    }
     // 红线：确认词义仅建立绑定，新建义项的三项能力均从待验证开始！
     setState((prev) => {
       const occ = prev.occurrences.find((o) => o.id === occurrenceId);
@@ -640,6 +639,10 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const deletePlan: WordFlowContextValue["deletePlan"] = (planId) => {
+    if (state.cloud?.plan_ids.includes(planId)) {
+      showToast("请在 Windows 端管理云端计划，再同步到手机。");
+      return;
+    }
     setState((prev) => {
       const nextPlans = prev.plans.filter((p) => p.id !== planId);
       return {
@@ -657,6 +660,10 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const resegmentPlanAudio: WordFlowContextValue["resegmentPlanAudio"] = (planId, granularity) => {
+    if (state.cloud?.plan_ids.includes(planId)) {
+      showToast("请在 Windows 端调整云端材料的切句方式。");
+      return;
+    }
     const version = `v${Date.now().toString().slice(-3)}-${granularity}`;
     setState((prev) => ({
       ...prev,
@@ -680,6 +687,10 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const togglePlanAudioSynced: WordFlowContextValue["togglePlanAudioSynced"] = (planId, action) => {
+    if (state.cloud?.plan_ids.includes(planId)) {
+      showToast("手机同步学习资料和作答，原声包请在 Windows 端管理。");
+      return;
+    }
     setState((prev) => ({
       ...prev,
       plans: prev.plans.map((p) => (p.id === planId ? { ...p, audio_synced: true } : p)),
@@ -704,12 +715,16 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     correct
   ) => {
     const accuracy = total > 0 ? Math.round((correct / total) * 100) : 0;
-    const date = new Date().toISOString().slice(5, 10);
+    const day = todayKey();
     setState((prev) => ({
       ...prev,
+      daily_stats: adjustDay(prev.daily_stats, day, total, correct),
+      cloud: prev.cloud && {
+        ...prev.cloud, local_daily_stats: adjustDay(prev.cloud.local_daily_stats, day, total, correct),
+      },
       placement_history: [
         ...prev.placement_history.slice(-11),
-        { id: uid("pl"), date, plan_title: planTitle, total, correct, accuracy },
+        { id: uid("pl"), date: day.slice(5), plan_title: planTitle, total, correct, accuracy },
       ],
     }));
   };
@@ -942,7 +957,7 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       label: label || "手动快照备份",
       sense_count: state.senses.filter((s) => !s.archived).length,
       plan_count: state.plans.length,
-      payload: JSON.stringify({ ...state, backups: [] }),
+      payload: JSON.stringify(backupPayload(state)),
     };
     setState((prev) => ({
       ...prev,
@@ -952,11 +967,15 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   };
 
   const restoreLocalBackup: WordFlowContextValue["restoreLocalBackup"] = (backupId) => {
+    if (state.cloud?.pending_event_ids.length) {
+      showToast("手机仍有作答待上传，请先同步再恢复快照。");
+      return false;
+    }
     const target = state.backups.find((b) => b.id === backupId);
     if (!target) return false;
     try {
       const parsed = JSON.parse(target.payload) as WordFlowState;
-      setState((prev) => ({ ...parsed, backups: prev.backups }));
+      setState((prev) => ({ ...parsed, settings: prev.settings, backups: prev.backups }));
       showToast(`已恢复至备份「${target.label}」。`);
       return true;
     } catch {
@@ -970,7 +989,7 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         format: "wordflow-study-1",
         schema_version: 7,
         exported_at: new Date().toISOString(),
-        state: { ...state, backups: [] },
+        state: backupPayload(state),
       },
       null,
       2
@@ -981,82 +1000,113 @@ export const WordFlowProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     try {
       const parsed = JSON.parse(raw);
       const nextState: WordFlowState = parsed.state || parsed;
-      if (!nextState || !Array.isArray(nextState.plans) || !Array.isArray(nextState.senses)) {
+      if (!nextState || nextState.version !== 7 ||
+          !["plans", "senses", "occurrences", "events", "daily_stats", "placement_history", "coach_lessons", "passage_notes"]
+            .every(key => Array.isArray(nextState[key as keyof WordFlowState])) || !nextState.incomplete_sessions) {
         return { ok: false, message: "文件缺少有效的 WordFlow 学习计划与词义数据。" };
       }
+      if (state.cloud?.pending_event_ids.length) return { ok: false, message: "手机仍有作答待上传，请先同步再导入。" };
+      const { cloud, skippedUndos } = restoreCloudQueue(nextState, state.cloud);
       createLocalBackup("导入前自动保护快照");
       setState((prev) => ({
         ...nextState,
+        cloud,
+        settings: prev.settings,
         backups: prev.backups,
       }));
-      return { ok: true, message: `已成功导入 ${nextState.plans.length} 个计划与 ${nextState.senses.length} 条词义。` };
+      const pending = cloud?.pending_event_ids.length ?? 0;
+      const queued = pending ? `已保留 ${pending} 条待同步作答，连接原学习库后可继续上传。` : "";
+      const undos = skippedUndos ? `${skippedUndos} 条撤销需要在原设备同步。` : "";
+      return { ok: true, message: `已成功导入 ${nextState.plans.length} 个计划与 ${nextState.senses.length} 条词义。${queued}${undos}` };
     } catch {
       return { ok: false, message: "JSON 文件格式错误，无法导入。" };
     }
   };
 
   const syncNow: WordFlowContextValue["syncNow"] = async (direction = "auto") => {
-    const endpoint = state.settings.sync_endpoint.trim();
-    const token = state.settings.sync_token.trim();
-    if (!endpoint || !token) {
-      return { status: "error", message: "请先填写同步地址（如 /sync）和至少 32 位同步密钥。" };
-    }
+    if (syncing.current) return { status: "error", message: "上次同步仍在进行中。" };
+    const local = current.current;
+    const endpoint = local.settings.sync_endpoint.trim();
+    const token = local.settings.sync_token.trim();
+    syncing.current = true;
+    const persist = (next: WordFlowState) => {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        throw new Error("本机存储空间不足或不可用，请导出备份后重试。");
+      }
+    };
     try {
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${token}`,
-      };
-      if (direction === "pull") {
-        const res = await fetch(endpoint, { method: "GET", headers });
-        if (!res.ok) return { status: "error", message: `拉取失败：HTTP ${res.status}` };
-        const etag = (res.headers.get("ETag") || "").replace(/"/g, "");
-        const text = await res.text();
-        const imp = importStudyJson(text);
-        if (!imp.ok) return { status: "error", message: imp.message };
-        updateSettings({ last_sync_at: new Date().toISOString(), last_sync_revision: etag || "synced" });
-        return { status: "synced", message: "已从云端拉取最新学习进度。" };
+      if (!endpoint) throw new Error("请填写同步接口地址。");
+      const headers: Record<string, string> = { Accept: MOBILE_ACCEPT };
+      if (!usesDeviceCredentials(endpoint)) {
+        if (token.length < 32) throw new Error("请填写至少 32 位的同步密钥。");
+        headers.Authorization = `Bearer ${token}`;
       }
-
-      const body = exportStudyJson();
-      const putHeaders: Record<string, string> = {
-        ...headers,
-        "Content-Type": "application/json; charset=utf-8",
-      };
-      if (direction === "auto" && state.settings.last_sync_revision) {
-        putHeaders["If-Match"] = `"${state.settings.last_sync_revision}"`;
-      }
-      const res = await fetch(endpoint, { method: "PUT", headers: putHeaders, body });
-      if (res.status === 412) {
-        const remoteRes = await fetch(endpoint, { method: "GET", headers });
-        const remoteEtag = (remoteRes.headers.get("ETag") || "").replace(/"/g, "");
-        let remoteData: WordFlowState | undefined;
-        try {
-          const parsed = await remoteRes.json();
-          remoteData = parsed.state || parsed;
-        } catch {
-          // ignore
+      const target = await syncTargetId(endpoint);
+      const checkCurrent = async () => {
+        if (await syncTargetId(endpoint) !== target || current.current !== local) {
+          throw new Error("同步期间手机数据或连接设置发生变化，请重新同步。");
         }
-        return {
-          status: "conflict",
-          message: "检测到云端与本机均有新进度，请选择要保留的版本。",
-          remoteRevision: remoteEtag,
-          remoteData,
-        };
-      }
-      if (!res.ok) return { status: "error", message: `上传失败：HTTP ${res.status}` };
-      const etag = (res.headers.get("ETag") || "").replace(/"/g, "");
-      updateSettings({ last_sync_at: new Date().toISOString(), last_sync_revision: etag || "synced" });
-      return { status: "synced", message: "已成功将本机学习快照上传到云端。" };
-    } catch {
-      return {
-        status: "error",
-        message: "无法连接到同步服务（请确认同步地址可达、HTTPS/隧道已开启且允许跨端访问）。",
       };
+      if (local.cloud?.pending_event_ids.length && local.cloud.target !== target) {
+        throw new Error("尚有上一个服务器的作答待上传，请切回原服务器并同步。");
+      }
+      const readRemote = async () => {
+        const response = await syncRequest(endpoint, "GET", headers);
+        if (response.status === 204) throw new Error("请更新云端同步服务，并先在 Windows 端上传学习数据。");
+        if (response.status !== 200) throw new Error(`拉取失败（HTTP ${response.status}）。`);
+        return decodeCloud(response.body, response.etag);
+      };
+      let remote = await readRemote();
+      if (remote.revision === "empty") throw new Error("连接成功，云端学习库为空。请先在 Windows 端同步学习资料。");
+      const { upload: changes, unavailable: initiallyUnavailable } = pendingAttempts(local, remote.view);
+      let unavailable = initiallyUnavailable;
+      if (changes.length) {
+        if (direction === "pull") throw new Error("手机有作答待上传，请点击「同步学习进度」提交并拉取最新进度。");
+        await checkCurrent();
+        persist(local);
+        const response = await syncRequest(endpoint, "PUT", {
+          ...headers, "Content-Type": "application/json", "If-Match": `"${remote.revision}"`,
+        }, attemptsBody(remote.view.library_id, changes));
+        if (response.status === 412) throw new Error("云端刚有更新，本机作答已保留，请重新同步。");
+        if (response.status !== 204) throw new Error(`作答未获确认（HTTP ${response.status}），已保留待同步记录。`);
+        remote = await readRemote();
+        const remaining = pendingAttempts(local, remote.view);
+        const unavailableAfterUpload = new Set(remaining.unavailable);
+        if (remote.revision === "empty" || remaining.upload.length ||
+            changes.some(event => unavailableAfterUpload.has(event.id))) {
+          throw new Error("未在云端核实全部作答，本机记录已保留，请重新同步。");
+        }
+        unavailable = remaining.unavailable;
+      }
+      await checkCurrent();
+      const next = mergeCloud(local, target, remote.view, remote.revision, unavailable);
+      if (next.cloud && changes.length) {
+        next.cloud.device_event_ids = [...new Set([
+          ...next.cloud.device_event_ids, ...changes.filter(e => !e.undone).map(e => e.id),
+        ])];
+      }
+      persist(next);
+      setState(next);
+      const progress = changes.length ? `已提交 ${changes.length} 条作答。` : "";
+      const conflicts = unavailable.length
+        ? `${unavailable.length} 条作答因云端词义已归档或移除，保留在手机待同步。` : "";
+      return { status: "synced", message: `${progress}已同步 ${remote.view.plans.length} 个云端计划、${remote.view.senses.length} 条词义。${conflicts}` };
+    } catch (error) {
+      return { status: "error", message: error instanceof Error ? error.message : "云同步连接失败，请检查服务器和手机网络。" };
+    } finally {
+      syncing.current = false;
     }
   };
 
   const resetDemoData = () => {
+    if (state.cloud?.pending_event_ids.length) {
+      showToast("手机仍有作答待上传，请先同步再重置。");
+      return;
+    }
     const fresh = createInitialState();
-    setState(fresh);
+    setState(prev => ({ ...fresh, settings: { ...prev.settings, last_sync_at: null, last_sync_revision: null }, backups: prev.backups }));
     showToast("已恢复内置示例学习数据。");
   };
 

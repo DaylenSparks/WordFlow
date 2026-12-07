@@ -13,6 +13,7 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from wordflow.android_sync import ANDROID_MEDIA_TYPE, android_library_id, android_progress, apply_android_attempts
 from wordflow.paths import database_path
 from wordflow.store import Store
 from wordflow.sync import EMPTY_REVISION, MAX_SNAPSHOT, SyncChanged, SyncError, accept_snapshot, capture_snapshot, write_atomic
@@ -32,14 +33,14 @@ def create_server(db_path: Path, token: str, port: int) -> ThreadingHTTPServer:
             super().setup()
             self.connection.settimeout(20)
 
-        def _reply(self, status: int, revision: str = "", data: bytes = b"") -> None:
+        def _reply(self, status: int, revision: str = "", data: bytes = b"", *, media_type: str = "application/json") -> None:
             self.send_response(status)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(data)))
             if revision:
                 self.send_header("ETag", f'"{revision}"')
             if data:
-                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Type", f"{media_type}; charset=utf-8")
             self.end_headers()
             if data:
                 self.wfile.write(data)
@@ -63,7 +64,11 @@ def create_server(db_path: Path, token: str, port: int) -> ThreadingHTTPServer:
                 return
             try:
                 with closing(Store.open_existing(db_path)) as store:
+                    library_id = android_library_id(store) if self.headers.get("Accept") == ANDROID_MEDIA_TYPE else None
                     snapshot = capture_snapshot(store)
+                if library_id:
+                    self._reply(200, snapshot.revision, android_progress(snapshot, library_id), media_type=ANDROID_MEDIA_TYPE)
+                    return
             except (SyncError, OSError, sqlite3.Error):
                 self._reply(503)
                 return
@@ -103,7 +108,10 @@ def create_server(db_path: Path, token: str, port: int) -> ThreadingHTTPServer:
                     self._put_audio(route.groups(), expected.group(1), data)
                     return
                 with closing(Store.open_existing(db_path)) as store:
-                    revision = accept_snapshot(store, data, expected.group(1), backup_dir)
+                    if self.headers.get("Accept") == ANDROID_MEDIA_TYPE:
+                        revision = apply_android_attempts(store, data, expected.group(1))
+                    else:
+                        revision = accept_snapshot(store, data, expected.group(1), backup_dir)
             except SyncChanged:
                 self._reply(412)
                 return

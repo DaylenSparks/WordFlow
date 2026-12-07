@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookCheck,
   Check,
@@ -217,6 +217,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
   }, [currentSense, state.senses]);
 
   const resetQuestionState = () => {
+    playRequest.current += 1;
     stopAllAudio();
     setCardRevealed(false);
     setPickedOption(null);
@@ -227,11 +228,14 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
     setSentenceRevealed(false);
   };
 
+  const playRequest = useRef(0);
   const triggerAudioForSense = async (sense: LearningSense) => {
+    const request = ++playRequest.current;
     const res = await playAudioOrSpeech({
       text: sense.example_en || sense.lemma,
       settings: state.settings,
     });
+    if (request !== playRequest.current) return;
     if (res.ok) {
       setListenSource(res.source);
       setListenPlayError(null);
@@ -287,6 +291,10 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
 
   const completeOrAdvance = (wasCorrect: boolean) => {
     if (!activeQueue) return;
+    if (kind === "placement" && !wasCorrect && currentSense &&
+        scopedSenses.some(s => s.id === currentSense.id && s.book === "learning")) {
+      moveSenseBook(currentSense.id, "studying", false);
+    }
     const nextCorrect = correctCount + (wasCorrect ? 1 : 0);
     setCorrectCount(nextCorrect);
     if (currentIdx + 1 >= activeQueue.length) {
@@ -317,8 +325,12 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
 
   const submitOptionAnswer = (choice: string) => {
     if (!currentSense || pickedOption !== null) return;
+    if (kind === "placement") {
+      setPickedOption(choice);
+      return;
+    }
     const isListenMode = selectedMode === "verify_listen" || selectedMode === "listen";
-    if (selectedMode === "verify_listen" && !listenSource) {
+    if (isListenMode && !listenSource) {
       showToast("盲听验证必须先成功播音，请先点击上方播放按钮。");
       return;
     }
@@ -337,7 +349,8 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
       sense_id: currentSense.id,
       ability,
       outcome,
-      audio_source: isListenMode ? listenSource || "tts" : null,
+      audio_source: isListenMode ? listenSource : null,
+      revealed_text: isListenMode && sentenceRevealed,
     });
     if (res.ok) {
       setLastRecorded({ senseId: currentSense.id, ability });
@@ -373,6 +386,10 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
   };
 
   const handleUndo = () => {
+    if (kind === "placement") {
+      setPickedOption(null);
+      return;
+    }
     if (!lastRecorded) return;
     const res = undoLastAttempt(lastRecorded.senseId, lastRecorded.ability);
     showToast(res.message);
@@ -479,9 +496,9 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               第 {currentIdx + 1} / {activeQueue.length} 题
             </span>
             <div style={{ display: "flex", gap: 6 }}>
-              {lastRecorded ? (
+              {(kind === "placement" ? pickedOption !== null : lastRecorded !== null) ? (
                 <button type="button" className="btn btn-sm" onClick={handleUndo}>
-                  <Undo2 size={13} /> 撤销上题
+                  <Undo2 size={13} /> {kind === "placement" ? "撤销本题" : "撤销上题"}
                 </button>
               ) : null}
               <button
@@ -770,7 +787,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
                       key={opt}
                       type="button"
                       className={`option-btn ${cls}`}
-                      disabled={pickedOption !== null}
+                      disabled={pickedOption !== null || (selectedMode === "listen" && !listenSource)}
                       onClick={() => submitOptionAnswer(opt)}
                     >
                       <span className="option-key">{i + 1}</span>
@@ -829,7 +846,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
         /* 本轮完成总结 */
         <section className="card" style={{ textAlign: "center", padding: "24px 18px" }}>
           <h2 style={{ margin: 0, fontSize: 19 }}>本轮练习完成</h2>
-          <p className="muted">能力账本与 FSRS 下次复习时间已更新。</p>
+          <p className="muted">{kind === "placement" ? "已保存本轮摸底结果。" : "能力账本与 FSRS 下次复习时间已更新。"}</p>
           <div className="metrics-grid-3" style={{ marginTop: 8 }}>
             <div className="metric-box">
               <span className="metric-val">{finishedReport.total}</span>
@@ -839,7 +856,7 @@ export const PracticeView: React.FC<PracticeViewProps> = ({
               <span className="metric-val" style={{ color: "var(--emerald)" }}>
                 {finishedReport.correct}
               </span>
-              <span className="metric-lbl">无提示通过</span>
+              <span className="metric-lbl">{kind === "placement" ? "答对" : "无提示通过"}</span>
             </div>
             <div className="metric-box">
               <span className="metric-val" style={{ color: "var(--primary)" }}>

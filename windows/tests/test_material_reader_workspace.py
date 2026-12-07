@@ -72,6 +72,15 @@ def test_read_and_play_indexed_audio_in_place(tmp_path, monkeypatch):
         play_file.assert_called_with(str(clips / "001.mp3"))
         click_link("播放第 3 句", "wordflow-audio:1")
         play_file.assert_called_with(str(clips / "003.mp3"))
+        # 点击句子卡片右侧空白区域（无文字链接处）同样可以直接播该句原声
+        first_blank = QPoint(browser.viewport().width() - 20, text_point("First").y())
+        assert browser.anchorAt(first_blank) == ""
+        QTest.mouseClick(browser.viewport(), Qt.LeftButton, pos=first_blank)
+        play_file.assert_called_with(str(clips / "001.mp3"))
+        third_blank = QPoint(browser.viewport().width() - 20, text_point("Third").y())
+        assert browser.anchorAt(third_blank) == ""
+        QTest.mouseClick(browser.viewport(), Qt.LeftButton, pos=third_blank)
+        play_file.assert_called_with(str(clips / "003.mp3"))
         highlights = browser.extraSelections()
         assert highlights[0].cursor.blockNumber() == 2
         assert playback.now.text() == "第 3 句"

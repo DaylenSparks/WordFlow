@@ -110,8 +110,7 @@ function speakWithTts(
       utter.onend = () => done(true);
       utter.onerror = () => done(false, "朗读播放失败，未能获取有效音源。");
       window.speechSynthesis.speak(utter);
-      // Fallback for headless / silent environments where onstart may not fire immediately
-      setTimeout(() => done(true), 220);
+      setTimeout(() => done(false, "未收到系统朗读回执，请确认手机已安装并启用英语 TTS 后重试。"), 10000);
     } catch {
       resolve({ ok: false, source: "tts", message: "朗读初始化失败。" });
     }

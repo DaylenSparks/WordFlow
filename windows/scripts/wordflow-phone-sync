@@ -1,0 +1,112 @@
+#!/usr/bin/python3 -I
+"""WordFlow Android restricted SSH command and one-time device enrollment."""
+
+import fcntl
+import http.client
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+LIMIT = 64 * 1024 * 1024
+MEDIA = "application/vnd.wordflow.android-progress+json"
+KEY_OPTIONS = 'restrict,command="/usr/local/libexec/wordflow-phone-sync"'
+
+
+def authorize():
+    if os.geteuid() != 0:
+        raise ValueError("请使用 root 管理员账户登记公钥。")
+    print("粘贴 WordFlow 手机设置中复制的 SSH 公钥，然后按回车。", flush=True)
+    fields = input().strip().split()
+    if len(fields) < 2 or fields[0] != "ssh-rsa" or not re.fullmatch(r"[A-Za-z0-9+/=]{100,2048}", fields[1]):
+        raise ValueError("请输入手机生成的一行 ssh-rsa 公钥。")
+    key = f"ssh-rsa {fields[1]}"
+    check = subprocess.run(["/usr/bin/ssh-keygen", "-lf", "-"], input=key + "\n", text=True, capture_output=True)
+    if check.returncode or not check.stdout.rstrip().endswith("(RSA)"):
+        raise ValueError("公钥格式无效。")
+    directory = Path("/root/.ssh")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / "authorized_keys"
+    line = f"{KEY_OPTIONS} {key} wordflow-android"
+    os.umask(0o077)
+    with path.open("a+", encoding="utf-8", errors="surrogateescape") as out:
+        fcntl.flock(out, fcntl.LOCK_EX)
+        out.seek(0)
+        existing = out.read()
+        matches = [row for row in existing.splitlines() if not row.lstrip().startswith("#") and fields[1] in row.split()]
+        if matches:
+            if matches != [line]:
+                raise ValueError("该公钥已有其他授权，请先由管理员检查。")
+            print("该设备已经登记。")
+            return
+        if existing and not existing.endswith("\n"):
+            out.write("\n")
+        out.write(line + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+    print("已登记手机公钥，可以在 WordFlow 中同步。")
+
+
+def service_token():
+    # Read the systemd configuration as data. Never run it as a shell script.
+    for line in Path("/etc/wordflow/sync.env").read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and key == "WORDFLOW_SYNC_TOKEN":
+            value = value.strip().strip("\"'")
+            if re.fullmatch(r"[A-Za-z0-9_~-]{32,256}", value):
+                return value
+    raise ValueError("服务器同步令牌配置无效。")
+
+
+def exchange():
+    raw = sys.stdin.buffer.readline(LIMIT + 1)
+    if not raw or len(raw) > LIMIT:
+        raise ValueError
+    request = json.loads(raw)
+    if not isinstance(request, dict) or set(request) != {"method", "ifMatch", "body"}:
+        raise ValueError
+    method, revision, body = request["method"], request["ifMatch"], request["body"]
+    if method not in ("GET", "HEAD", "PUT") or not isinstance(body, str) or not isinstance(revision, str):
+        raise ValueError
+    headers = {"Authorization": "Bearer " + service_token(), "Accept": MEDIA}
+    if method == "PUT":
+        batch = json.loads(body)
+        if (not isinstance(batch, dict) or batch.get("format") != "wordflow-android-attempts-1"
+                or not isinstance(batch.get("events"), list) or not re.fullmatch(r'"(empty|[0-9a-f]{64})"', revision)):
+            raise ValueError
+        headers.update({"If-Match": revision, "Content-Type": "application/json"})
+    elif body or revision:
+        raise ValueError
+    conn = http.client.HTTPConnection("127.0.0.1", 8766, timeout=35)
+    try:
+        conn.request(method, "/sync", body=body.encode() if method == "PUT" else None, headers=headers)
+        response = conn.getresponse()
+        # Older servers ignore Accept. Do not return their desktop snapshots over a device key.
+        if method == "GET" and response.status == 200 and response.headers.get_content_type() != MEDIA:
+            raise ValueError
+        payload = response.read(LIMIT + 1)
+        if len(payload) > LIMIT:
+            raise ValueError
+        json.dump({"status": response.status, "etag": response.getheader("ETag", ""), "body": payload.decode()},
+                  sys.stdout, ensure_ascii=False, separators=(",", ":"))
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--authorize":
+        try:
+            authorize()
+        except (OSError, ValueError, EOFError) as exc:
+            sys.exit(str(exc))
+    elif len(sys.argv) == 1 and os.environ.get("SSH_ORIGINAL_COMMAND") == "wordflow-mobile-sync":
+        try:
+            signal.alarm(65)
+            exchange()
+        except (OSError, ValueError, TypeError, RecursionError, http.client.HTTPException):
+            sys.exit("手机同步请求失败，请检查协议版本及服务器配置。")
+    else:
+        sys.exit(1)

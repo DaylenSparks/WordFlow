@@ -233,6 +233,49 @@ def test_plan_selection_refreshes_stats_with_shared_words_and_opens_all_words(de
     assert words.model.rowCount() == len(store.document_words(second))
 
 
+def test_verified_sense_cards_open_help_for_their_scope(desktop, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QPushButton
+
+    from wordflow.ui import widgets as widgets_mod
+
+    app, window, ctx = desktop
+    plan = Importer(ctx.store, ctx.dictionary, ExtractOptions()).import_article("苹果", "An apple.").document_id
+    ctx.store.set_study_plan(plan)
+    opened = []
+
+    def fake_show(parent, title, text, *, tone="green"):
+        dlg = widgets_mod.HelpInfoDialog(title, text, tone=tone, parent=parent)
+        assert dlg.ok_button.text() == "我知道了"
+        opened.append((parent, title, text, tone))
+        dlg.close()
+        return 0
+
+    monkeypatch.setattr(widgets_mod, "show_help_dialog", fake_show)
+
+    for page, card, scope in (
+        ("plans", window.pages["plans"].pill_verified, "斜杠左边是本计划"),
+        ("mastered", window.pages["mastered"].mp_total, "整个词库"),
+    ):
+        window.go(page)
+        app.processEvents()
+        button = card.findChild(QPushButton, "metricHelp")
+        assert button.isVisible() and button.text() == "?"
+        assert button.geometry().left() > card.caption_label.geometry().right()
+        assert button.geometry().bottom() < card.value_label.geometry().top()
+        for _ in range(80):
+            if button.hasFocus():
+                break
+            QTest.keyClick(app.focusWidget() or window, Qt.Key_Tab)
+        assert button.hasFocus()
+        QTest.keyClick(button, Qt.Key_Space)
+        assert opened
+        parent, title, text, _tone = opened[-1]
+        assert parent == card and title == "全局已验证词义"
+        assert scope in text and "任意一项" in text and "手动加入熟词本" in text
+
+
 def test_paused_placement_marks_headwords_in_default_known_book(desktop):
     from PySide6.QtWidgets import QPushButton
 
@@ -242,8 +285,9 @@ def test_paused_placement_marks_headwords_in_default_known_book(desktop):
     apple = store.ensure_word("apple", "apple", ctx.dictionary.lookup("apple"))
     book = store.ensure_word("book", "book", ctx.dictionary.lookup("book"))
     store.move_words_to_mastered([book])
+    tree = store.ensure_word("tree", "tree", ctx.dictionary.lookup("tree"))
     session = store.create_session("placement", "quiz", None, None, [
-        {"word_id": apple, "correct": "苹果", "options": ["苹果", "书"]}, {"word_id": book},
+        {"word_id": apple, "correct": "苹果", "options": ["苹果", "树"]}, {"word_id": tree},
     ])
     window.go("placement")
     page = window.pages["placement"]
@@ -269,6 +313,98 @@ def test_paused_placement_marks_headwords_in_default_known_book(desktop):
     assert StudyService(store, ctx.dictionary).undo_last(session) is not None
     known.reload()
     assert known.sense_model.rows == []
+
+
+def test_placement_skips_words_mastered_after_queue_creation(desktop):
+    _, window, ctx = desktop
+    ctx.settings.set("auto_speak", "0")
+    store = ctx.store
+    study = StudyService(store, ctx.dictionary)
+    apple, talk, book, tree = [
+        store.ensure_word(lemma, lemma, ctx.dictionary.lookup(lemma)) for lemma in ("apple", "talk", "book", "tree")
+    ]
+    session = store.create_session("placement", "quiz", None, None, [
+        {"word_id": word_id, "options": ["词义"]} for word_id in (apple, talk, book, tree)
+    ])
+    study.answer(session, store.session_items(session)[0], result="correct", rating=None, chosen=None)
+    other = store.create_session("placement", "quiz", None, None, [{"word_id": talk}])
+    study.answer(other, store.session_items(other)[0], result="mastered", rating=None, chosen=None)
+    known_state = store.load_state(talk)
+
+    window.go("placement")
+    page = window.pages["placement"]
+    page._mount(session)
+    widget = page.study_widget
+    assert widget.current["word_id"] == book
+    assert widget.progress.text() == "2 / 3"
+    store.move_words_to_mastered([tree])
+    widget._placement("unknown")
+    widget._next()
+
+    items = store.session_items(session)
+    assert [item["result"] for item in items] == ["correct", "already_mastered", "unknown", "already_mastered"]
+    assert items[1]["answered_at"] is None and items[3]["answered_at"] is None
+    assert store.get_session(session)["status"] == "completed"
+    assert store.load_state(talk) == known_state
+    assert store.conn.execute("SELECT COUNT(*) FROM review_logs WHERE session_id = ?", (session,)).fetchone()[0] == 2
+    report = study.report(session)
+    assert (report["total"], report["correct"], report["unknown"], report["skip"]) == (2, 1, 1, 0)
+
+
+def test_edit_word_buttons_save_and_move_between_books(desktop, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QPushButton
+
+    from wordflow.ui.dialogs import WordDialog
+
+    _, window, ctx = desktop
+    ctx.settings.set("auto_speak", "0")
+    store = ctx.store
+    apple = store.ensure_word("apple", "apple", ctx.dictionary.lookup("apple"))
+    book = store.ensure_word("book", "book", ctx.dictionary.lookup("book"))
+    store.move_words_to_new_book([apple])
+    session = store.create_session("placement", "quiz", None, None, [{"word_id": apple}, {"word_id": book}])
+
+    dialog = WordDialog(ctx, apple, window)
+    dialog.table.item(0, 2).setText("自定义释义")
+    dialog.notes.setPlainText("编辑时写下的笔记")
+    next(button for button in dialog.findChildren(QPushButton) if button.text() == "加入在学本").click()
+    assert dialog.result() == QDialog.Accepted
+    state = store.load_state(apple)
+    assert (state.status, state.notes) == ("learning", "编辑时写下的笔记")
+    studying, _ = store.list_studying_senses(query="apple")
+    assert [row["gloss_zh"] for row in studying] == ["自定义释义"]
+    assert store.list_new_words(query="apple")[1] == 0
+
+    def choose_known(edit_dialog):
+        edit_dialog.example.setText("An apple fell from the tree.")
+        next(button for button in edit_dialog.findChildren(QPushButton) if button.text() == "加入熟词本").click()
+        return edit_dialog.result()
+
+    monkeypatch.setattr(WordDialog, "exec", choose_known)
+    window.go("placement")
+    page = window.pages["placement"]
+    page._mount(session)
+    widget = page.study_widget
+    assert widget.current["word_id"] == apple
+    widget.edit_button.click()
+
+    assert widget.current["word_id"] == book
+    assert store.session_items(session)[0]["result"] == "already_mastered"
+    state = store.load_state(apple)
+    assert state.status == "mastered" and state.interval_days == 21
+    assert any(row["sentence"] == "An apple fell from the tree." for row in store.examples_of(apple))
+    assert store.list_studying_senses(query="apple")[1] == 0
+    known, _ = store.list_verified_senses(query="apple", include_manual=True)
+    assert [row["sense_id"] for row in known] == [studying[0]["sense_id"]]
+    assert not any(ability["verified"] for ability in known[0]["abilities"].values())
+
+    dialog = WordDialog(ctx, apple, window)
+    dialog.notes.setPlainText("只修改笔记")
+    next(button for button in dialog.findChildren(QPushButton) if button.text() == "保存").click()
+    assert dialog.result() == QDialog.Accepted
+    saved_state = store.load_state(apple)
+    assert saved_state.notes == "只修改笔记"
+    assert saved_state.next_review_at == state.next_review_at
 
 
 def test_placement_report_previews_only_this_session_in_question_order(desktop):

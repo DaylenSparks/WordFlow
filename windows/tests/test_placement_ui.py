@@ -1,10 +1,74 @@
 import os
 from pathlib import Path
+from time import monotonic
 
 from wordflow.extract import ExtractOptions
 from wordflow.importer import Importer
 from wordflow.study import StudyService
 from tests.support import write_dictionary
+
+
+def test_word_speech_waits_and_cancels_stale_requests(tmp_path, monkeypatch):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    from wordflow.context import AppContext
+    from wordflow.ui.study_widget import StudyWidget
+
+    monkeypatch.setenv("WORDFLOW_DATA", str(tmp_path / "data"))
+    application = QApplication.instance() or QApplication([])
+    ctx = AppContext(db_path=tmp_path / "app.db")
+    ctx.settings.set("auto_speak", "1")
+    comparison = ctx.store.ensure_word("comparison", "comparison", None)
+    apple = ctx.store.ensure_word("apple", "apple", None)
+    sentence = "The website offers a comparison of ticket prices."
+    session = ctx.store.create_session("placement", "quiz", None, None, [
+        {"word_id": comparison, "example": sentence}, {"word_id": apple},
+    ])
+    spoken = []
+    wav = tmp_path / "sentence.wav"
+    wav.touch()
+    monkeypatch.setattr(ctx.speech, "speak", lambda text: (spoken.append((text, monotonic())) or True, ""))
+    monkeypatch.setattr(ctx.speech, "stop", lambda: (True, ""))
+    synthesized = []
+    monkeypatch.setattr(ctx.speech, "synthesize", lambda text: (synthesized.append(text) or wav, ""))
+    widget = StudyWidget(ctx, session)
+    monkeypatch.setattr(widget.sentence_player, "play_file", lambda _path: None)
+    widget.show()
+    application.processEvents()
+    try:
+        QTest.qWait(150)
+        widget.speak_button.click()
+        QTest.qWait(150)
+        last_click = monotonic()
+        widget.speak_button.click()
+        assert spoken == []
+        QTest.qWait(380)
+        assert spoken == []
+        QTest.qWait(250)
+        assert len(spoken) == 1
+        text, played_at = spoken[0]
+        assert text == "comparison"
+        assert played_at - last_click >= 0.49
+
+        widget.speak_button.click()
+        widget.speak_sentence.click()
+        QTest.qWait(550)
+        assert synthesized == [sentence] and len(spoken) == 1
+
+        widget.speak_button.click()
+        widget._placement("skip")
+        QTest.qWait(630)
+        assert [word for word, _ in spoken] == ["comparison", "apple"]
+
+        widget.speak_button.click()
+        widget.hide()
+        widget.show()
+        QTest.qWait(550)
+        assert len(spoken) == 2
+    finally:
+        widget.close()
+        ctx.close()
 
 
 def test_placement_can_speak_sentence_at_two_speeds_and_file_the_word(tmp_path: Path):

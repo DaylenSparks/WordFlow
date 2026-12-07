@@ -16,6 +16,7 @@ from wordflow.constants import (
     MP3_GRANULARITY_SENTENCE,
 )
 from wordflow.image_material import IMAGE_EXTENSIONS, classify_ocr_lines, enrich_image, prepare_image
+from wordflow.ocr import OCRUnavailable
 from wordflow.settings import Settings
 from wordflow.talk_clips import (
     AUDIO_EXTENSIONS,
@@ -151,10 +152,24 @@ def import_material_file(
     *,
     entry_kind: str | None = None,
     segmentation: SegmentationConfig | dict | None = None,
+    additional_images: tuple[Path, ...] = (),
 ):
     store = importer.store
     path = Path(path)
-    if retry:
+    image_sources: list[tuple[Path, str]] = []
+    if additional_images:
+        paths = (path, *additional_images)
+        for image in paths:
+            if material_kind(image) != "image":
+                raise ValueError(f"{image.name} 不是支持的图片格式。")
+            try:
+                image_sources.append((image, source_fingerprint(image, cancelled)))
+            except OSError as exc:
+                raise ValueError(f"无法读取截图 {image.name}。{exc}") from exc
+        hashes = ":".join(digest for _, digest in image_sources)
+        fingerprint = hashlib.sha256(f"wordflow:screenshot-batch:v1:{hashes}".encode("ascii")).hexdigest()
+        kind, resolved_entry = "image", ENTRY_SCREENSHOT_VOCAB
+    elif retry:
         fingerprint, kind = retry["fingerprint"], retry["material_kind"]
         resolved_entry = retry.get("entry_kind") or entry_kind_for_path(path, entry_kind) or (
             ENTRY_SCREENSHOT_VOCAB if kind == "image" else ENTRY_VIDEO_TALK
@@ -192,9 +207,25 @@ def import_material_file(
         if kind == "image":
             if existing:
                 text = store.get_document(existing["document_id"])["content"]
+            elif image_sources:
+                texts = []
+                for number, (image, digest) in enumerate(image_sources, 1):
+                    if cancelled():
+                        raise InterruptedError("已取消。")
+                    report(f"正在识别第 {number} / {len(image_sources)} 张截图：{image.name}")
+                    try:
+                        texts.append(prepare_image(image, folder / "screenshots" / digest))
+                    except (OSError, ValueError, OCRUnavailable) as exc:
+                        raise ValueError(f"{image.name}：{exc}") from exc
+                text = "\n".join(texts)
             else:
                 report("正在本机识别截图中的英文。")
                 text = prepare_image(path, folder)
+            if cancelled():
+                raise InterruptedError("已取消。")
+            if image_sources:
+                sources = [{"path": str(image.resolve()), "sha256": digest} for image, digest in image_sources]
+                (folder / "screenshots.json").write_text(json.dumps(sources, ensure_ascii=False, indent=2), encoding="utf-8")
             material_segments = classify_ocr_lines(text)
         else:
             local = prepare_material_talk(
@@ -210,6 +241,8 @@ def import_material_file(
             clip_version = local.clip_version or active_clip_version(folder)
             material_segments = _segments_from_clips(sentence_rows(folder, clip_version), default_audio_source="original")
         title = f"截图 {fingerprint[:8]}" if path.parent == data_dir / "screenshots" else path.stem
+        if image_sources:
+            title = f"{title} 等 {len(image_sources)} 张截图"
         ai_client = None
         if settings.flag("ai_sense_disambiguate"):
             try:
@@ -220,7 +253,7 @@ def import_material_file(
             title,
             text,
             fingerprint,
-            path,
+            path if not image_sources and path.is_file() else None,
             kind,
             pack_path,
             entry_kind=resolved_entry,

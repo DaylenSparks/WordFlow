@@ -25,8 +25,11 @@ from wordflow.store import Store
 from wordflow.timeutil import now_local
 
 BUDGET = 8192
-RULES = ("用熟词本(global_known)与听懂/能说池组织自然日常英语对话，穿插在学本(studying)和少量生词本(new_words)词义。"
-         "每轮自然带入 1–2 个目标，先用例句示范，再换情境只给任务，让我独立说出。熟词不足用基础英语。"
+RULES = ("按总熟词本(global_known)优先选陪练目标，穿插在学本(studying)和少量生词本(new_words)词义。"
+         "课包的 known_book_sample 是熟词样本，完整排课前请用 list_vocab(scope='global_known', filter='all') 翻页读取。"
+         "headword 只表示词头熟悉，具体用法结合原句核对。语音提问的背景词取 known_listen_pool，"
+         "要求主动说出的背景词取 known_speak_pool。词池不足时用基础英语过渡，池为空也可开课，无需先做看拼写或盲听。"
+         "每轮带入 1–2 个目标，未验证或待复查时用简短例句示范，再换情境让学习者独立说出。"
          "刚在对话中练过 1 次的生词不要立刻调用 add_known_words 加入熟词本，请调用 add_studying_words 放入在学本累计练习次数；"
          "多次对话熟练或经我确认后再加入熟词本。不要朗读 ID、JSON 或词表。"
          "正式课次课后先调用 preview_lesson_result，核对后调用 commit_lesson_result，按回执报告结果。")
@@ -71,23 +74,27 @@ def page_limits(limit, offset):
 def lesson_view(snap):
     view = fields(snap, "lesson_id scene status needs_material_preparation request_id replayed commit_receipt")
     view.update(plan={"plan_id": snap["plan_id"], "title": snap["plan_title"][:180]}, instructions=RULES,
-                targets=[fields(t, "sense_id lemma pos usage_en gloss_zh example_en translation_zh", 300)
+                targets=[fields(t, "sense_id lemma pos usage_en gloss_zh example_en translation_zh familiarity abilities", 300)
                          for t in snap["targets"]], has_more=False, pool_counts={})
-    pools = []
-    for ability in ("listen", "speak"):
-        key = f"known_{ability}_pool"
-        columns = "lemma pos gloss_zh" + (" audio_source" if ability == "listen" else "")
+    pools = {}
+    for scope, key, columns in (
+        ("listen", "known_listen_pool", "lemma pos gloss_zh audio_source"),
+        ("speak", "known_speak_pool", "lemma pos gloss_zh"),
+        ("known_book", "known_book_sample", "lemma pos gloss_zh record_type"),
+    ):
+        if key not in snap:
+            continue
         pool = [fields(row, columns, 96) for row in snap[key]]
         view[key] = pool
-        pools.append(pool)
-        total = snap.get("pool_counts", {}).get(ability, len(pool))
-        view["pool_counts"][ability] = {"available": total, "returned": len(pool)}
+        pools[scope] = pool
+        total = snap.get("pool_counts", {}).get(scope, len(pool))
+        view["pool_counts"][scope] = {"available": total, "returned": len(pool)}
         view["has_more"] |= total > len(pool)
-    while size(view) > BUDGET - 16 and any(pools):
-        max(pools, key=len).pop()
+    while size(view) > BUDGET - 16 and any(pools.values()):
+        max(pools.values(), key=len).pop()
         view["has_more"] = True
-    for ability, pool in zip(("listen", "speak"), pools):
-        view["pool_counts"][ability]["returned"] = len(pool)
+    for scope, pool in pools.items():
+        view["pool_counts"][scope]["returned"] = len(pool)
     # Extreme source text (including escaped control characters) or a long receipt.
     while size(view) > BUDGET:
         candidates = [(t, k) for t in view["targets"] for k in
@@ -151,7 +158,8 @@ def list_plans(store, query: str = "", limit: int = 20, offset: int = 0):
 def start_lesson(store, scope: str = "plan", plan_id: int | None = None, plan_query: str = "",
                  scene: str = "", request_id: str = "", target_limit: int = 2, listen_limit: int = 60,
                  speak_limit: int = 40, target_sense_ids: list[str] | None = None):
-    """生成并保存语音课包。每次新课提供唯一 request_id，网络重试沿用。遇 ambiguous_plan 先询问。"""
+    """生成并保存语音课包。排课先读取总熟词本。自动选目标时优先从熟词取词，对话背景词按听懂与能说能力池取用。
+    每次新课提供唯一 request_id，网络重试沿用。遇 ambiguous_plan 先询问。"""
     if scope == "plan":
         plan_id = resolve_plan(store, plan_id, plan_query)
     elif scope != "global" or plan_id is not None or plan_query.strip():
@@ -268,8 +276,10 @@ def add_studying_words(
 
 def list_vocab(store, scope: str = "global_verified", plan_id: int | None = None, plan_query: str = "",
                filter: str = "all", query: str = "", limit: int = 40, offset: int = 0):
-    """分页查词义。
-    - global_known：总熟词本（all 包含自认熟词）；global_verified：仅查已验证词义。
+    """分页查词本。
+    - global_known：总熟词本，all 包含已验证词义、自认词义、按词头标记的熟词。
+      record_type=headword 的记录没有 sense_id，开课指定词义时须从计划词本核对具体用法。
+    - global_verified：仅查已验证词义。
     - studying：在学本（已对话/练习接触过、尚未加入熟词本的过渡集合，支持可选 plan_id/plan_query）。
     - new_words：生词本（学习计划全部词义扣除总熟词本与在学本后剩下的生词，支持可选 plan_id/plan_query）。
     - plan：计划词本（支持 all/to_learn/studying/verified/needs_confirmation）。继续翻页用 next_offset。"""
@@ -280,7 +290,8 @@ def list_vocab(store, scope: str = "global_verified", plan_id: int | None = None
         ):
             raise ValueError("全局熟词本不接受计划参数，请检查能力筛选。")
         rows, total = store.list_verified_senses(query=query, ability_filter=filter, limit=limit, offset=offset,
-                                                include_manual=scope == "global_known")
+                                                include_manual=scope == "global_known",
+                                                include_headwords=scope == "global_known")
     elif scope == "studying":
         pid = resolve_plan(store, plan_id, plan_query) if (plan_id is not None or plan_query.strip()) else None
         rows, total = store.list_studying_senses(query=query, document_id=pid, limit=limit, offset=offset)
@@ -315,6 +326,7 @@ def list_vocab(store, scope: str = "global_verified", plan_id: int | None = None
             item["verified"] = [k for k, v in row["abilities"].items() if v["verified"]]
         if scope == "global_known":
             item["manual_added"] = bool(row["manual_added_at"])
+            item["record_type"] = "sense" if row["sense_id"] else "headword"
         if scope == "studying" or (scope == "plan" and filter == "studying"):
             item["practice_count"] = int(row.get("practice_count") or 1)
             if row.get("studying_notes"):

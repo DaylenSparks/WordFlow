@@ -107,6 +107,7 @@ export interface AbilityEvent {
   ability: AbilityKind;
   outcome: AbilityOutcome;
   audio_source: AudioSource | null;
+  revealed_text?: boolean;
   speak_evidence: SpeakEvidence | null;
   learner_utterance: string | null;
   prompt_given: string | null;
@@ -248,4 +249,19 @@ export interface WordFlowState {
   backups: BackupSnapshot[];
   incomplete_sessions: Partial<Record<PracticeKind, IncompleteSession>>;
   settings: AppSettings;
+  cloud?: CloudLibrary;
+}
+
+/** Sync only the downloaded library and attempts made against its senses. */
+export interface CloudLibrary {
+  target: string;
+  library_id: string;
+  plan_ids: string[];
+  sense_ids: string[];
+  event_ids: string[];
+  pending_event_ids: string[];
+  device_event_ids: string[];
+  local_daily_stats: DailyStat[];
+  sense_edits: Record<string, Partial<Pick<LearningSense,
+    "gloss_zh" | "usage_en" | "pos" | "phonetic" | "archived" | "book" | "manual_known">>>;
 }

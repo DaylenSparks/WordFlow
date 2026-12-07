@@ -19,6 +19,7 @@ from wordflow.constants import (
     OUTCOME_ASSISTED,
     OUTCOME_FAIL,
     OUTCOME_PASS,
+    PLACEMENT_ALREADY_MASTERED,
     RATING_AGAIN,
     RATING_EASY,
     RATING_GOOD,
@@ -385,7 +386,7 @@ class StudyService:
     def report(self, session_id: int) -> dict:
         session = self.store.get_session(session_id)
         items = self.store.session_items(session_id)
-        counts = Counter(item["result"] for item in items if item["result"])
+        counts = Counter(item["result"] for item in items if item["result"] and item["result"] != PLACEMENT_ALREADY_MASTERED)
         correct_n = counts["correct"] + counts[OUTCOME_PASS]
         wrong_n = counts["wrong"] + counts[OUTCOME_FAIL]
         assisted_n = counts[OUTCOME_ASSISTED]
