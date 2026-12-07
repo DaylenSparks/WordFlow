@@ -6,8 +6,9 @@ import os
 from contextlib import closing
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 from wordflow.backup import BackupError, backup_database, maybe_auto_backup, restore_database
 from wordflow.store import Store
 from wordflow.sync import (
-    EMPTY_REVISION, MAX_SNAPSHOT, SyncError, SyncResult, accept_snapshot, capture_snapshot,
+    EMPTY_REVISION, MAX_SNAPSHOT, PendingDownload, SyncError, SyncResult, accept_snapshot, capture_snapshot,
     normalize_endpoint, sync_progress, write_snapshot,
 )
 from wordflow.timeutil import now_local
@@ -40,6 +41,8 @@ from wordflow.vocab import export_csv, export_json, import_table
 
 
 class SettingsPage(QWidget):
+    sync_stopped = Signal()
+
     def __init__(self, ctx, navigator):
         super().__init__()
         self.ctx = ctx
@@ -189,6 +192,10 @@ class SettingsPage(QWidget):
         self._build_cloud_sync(layout)
         layout.addWidget(shortcuts_card)
         layout.addStretch(1)
+        self.auto_sync_timer = QTimer(self)
+        self.auto_sync_timer.timeout.connect(self.try_auto_sync)
+        self.auto_sync_timer.start(60_000)
+        QTimer.singleShot(0, self, self.try_auto_sync)
 
     def _build_cloud_sync(self, layout) -> None:
         frame, inner = card()
@@ -205,6 +212,10 @@ class SettingsPage(QWidget):
         fields.addRow("服务器同步地址", self.sync_url)
         fields.addRow("同步密钥", self.sync_token)
         inner.addLayout(fields)
+        self.auto_sync = QCheckBox("自动同步学习进度（启动、每分钟和退出时）")
+        self.auto_sync.setChecked(self.ctx.settings.get("cloud_auto_sync", "1") == "1")
+        self.auto_sync.toggled.connect(lambda enabled: self.ctx.settings.set("cloud_auto_sync", int(enabled)))
+        inner.addWidget(self.auto_sync)
         buttons = QHBoxLayout()
         sync = QPushButton("同步学习进度")
         sync.setObjectName("primary")
@@ -417,7 +428,7 @@ class SettingsPage(QWidget):
             self._start_sync(choice, conflict)
 
     def _start_sync(self, choice: str = "", conflict: SyncResult | None = None) -> None:
-        if any(worker.isRunning() for worker in self.navigator.findChildren(CallWorker)):
+        if self.sync_in_progress() or any(worker.isRunning() for worker in self.navigator.findChildren(CallWorker)):
             self.sync_status.setText("后台任务仍在运行，请在结束后同步。")
             return
         try:
@@ -445,57 +456,100 @@ class SettingsPage(QWidget):
             settings.set("cloud_sync_url", url)
             settings.set("cloud_sync_token", token)
         self.sync_url.setText(url)
+        self.sync_token.setModified(False)
         self.sync_choices.hide()
+        self._run_sync(url, token, choice=choice, conflict=conflict)
+
+    def try_auto_sync(self) -> bool:
+        if (not self.auto_sync.isChecked() or self.sync_in_progress() or self._sync_conflict
+                or any(worker.isRunning() for worker in self.navigator.findChildren(CallWorker))):
+            return False
+        url = self.ctx.settings.get("cloud_sync_url")
+        token = self.ctx.settings.get("cloud_sync_token")
+        if not url or not token:
+            return False
+        self._run_sync(url, token, automatic=True)
+        return True
+
+    def _run_sync(self, url: str, token: str, *, choice: str = "", conflict: SyncResult | None = None,
+                  automatic: bool = False) -> None:
         self.sync_status.setText("正在同步学习进度…")
         db_path, backup_path = self.ctx.db_path, self.ctx.backup_path
 
         def run(_worker):
             with closing(Store.open_existing(db_path)) as store:
-                return sync_progress(store, url, token, backup_path, choice=choice, conflict=conflict)
+                return sync_progress(store, url, token, backup_path, choice=choice, conflict=conflict,
+                                     defer_download=automatic)
 
-        progress = QProgressDialog("正在同步学习进度…", "", 0, 0, self)
-        progress.setCancelButton(None)
-        progress.setWindowModality(Qt.ApplicationModal)
-        progress.setWindowFlags(Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
-        progress.setWindowTitle("云同步")
-        progress.setMinimumDuration(0)
         worker = CallWorker(run, self)
         self._sync_worker = worker
         worker.succeeded.connect(self._sync_finished)
         worker.failed.connect(self._sync_failed)
         worker.finished.connect(self._sync_stopped)
-        worker.finished.connect(progress.close)
-        worker.finished.connect(progress.deleteLater)
+        if not automatic:
+            progress = QProgressDialog("正在同步学习进度…", "", 0, 0, self)
+            progress.setCancelButton(None)
+            progress.setWindowModality(Qt.ApplicationModal)
+            progress.setWindowFlags(Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
+            progress.setWindowTitle("云同步")
+            progress.setMinimumDuration(0)
+            worker.finished.connect(progress.close)
+            worker.finished.connect(progress.deleteLater)
+            progress.show()
+            progress.setValue(0)
         worker.finished.connect(worker.deleteLater)
         worker.start()
-        progress.show()
-        progress.setValue(0)
 
     def sync_in_progress(self) -> bool:
-        return bool(self._sync_worker and self._sync_worker.isRunning())
+        return self._sync_worker is not None
 
     def _sync_stopped(self) -> None:
         self._sync_worker = None
+        self.sync_stopped.emit()
 
     def _sync_failed(self, message: str) -> None:
         self._sync_conflict = None
         self.sync_status.setText(f"同步失败。{message}")
+        self.navigator.settings_button.setText("设置 · 同步失败")
 
     def _reload_after_sync(self) -> None:
         for key in ("placement", "learn", "review"):
             self.navigator.pages[key].reset_after_restore()
         self.on_show()
 
-    def _sync_finished(self, result: SyncResult) -> None:
+    def _sync_finished(self, result: SyncResult | PendingDownload) -> None:
+        refresh_route = None
+        if isinstance(result, PendingDownload):
+            route = self.navigator.current_route
+            pages = self.navigator.pages
+            if (QApplication.activeModalWidget() or route in {"reader", "shadowing", "import", "assistant", "coach"}
+                    or any(pages[key].study_widget for key in ("placement", "learn", "review"))
+                    or any(w != self._sync_worker and w.isRunning() for w in self.navigator.findChildren(CallWorker))
+                    or (route == "settings" and (self.sync_url.isModified() or self.sync_token.isModified()))):
+                self.sync_status.setText("云端有新进度，结束当前操作后会自动重试。")
+                return
+            try:
+                revision = accept_snapshot(self.ctx.store, result.snapshot.data, result.expected_local,
+                                           self.ctx.backup_path, remember=True)
+            except (OSError, SyncError) as exc:
+                self._sync_failed(str(exc))
+                return
+            result = SyncResult("downloaded", revision, revision)
+            if route and route != "settings":
+                refresh_route = route
         self._sync_conflict = result if result.action == "conflict" else None
         if result.action == "downloaded":
             self._reload_after_sync()
+            if refresh_route:
+                self.navigator.go(refresh_route)
         if result.action == "conflict":
             self.sync_use_local.setVisible(result.local != EMPTY_REVISION)
             self.sync_use_remote.setVisible(result.remote != EMPTY_REVISION)
             self.sync_choices.show()
             message = "本机和云端的数据版本不一致。请选择要采用的进度，另一份会保留为备份。"
+            self.navigator.settings_button.setText("设置 · 同步冲突")
         else:
+            self.navigator.settings_button.setText("设置")
             message = {"downloaded": "已从云端同步学习进度。", "uploaded": "已把学习进度上传到云端。",
                        "current": "本机和云端的学习进度一致。"}[result.action]
         self.sync_status.setText(message)

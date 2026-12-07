@@ -25,6 +25,7 @@ def desktop(tmp_path, monkeypatch):
     window = MainWindow(ctx)
     window.show()
     yield application, window, ctx
+    window.pages["settings"].auto_sync.setChecked(False)
     window.close()
     ctx.close()
     application.setStyleSheet(original_theme)
@@ -529,6 +530,78 @@ def test_sync_settings_run_in_background_and_restore_local_snapshot(desktop, tmp
             assert ctx.store.load_state(apple).status != "mastered"
             assert ctx.settings.get("cloud_sync_token") == token
             assert "已从学习数据文件恢复" in page.sync_status.text()
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def test_automatic_sync_startup_timer_conflict_and_exit(desktop, tmp_path):
+    from contextlib import closing
+    from threading import Thread
+    from time import monotonic, sleep
+
+    from PySide6.QtWidgets import QStatusBar
+
+    from wordflow.store import Store
+    from wordflow.sync_server import create_server
+
+    app, window, ctx = desktop
+    page = window.pages["settings"]
+    cloud = tmp_path / "cloud.db"
+    token = "test-wordflow-automatic-sync-safe"
+
+    def settle():
+        deadline = monotonic() + 10
+        app.processEvents()
+        while page.sync_in_progress() and monotonic() < deadline:
+            sleep(0.01)
+            app.processEvents()
+        assert not page.sync_in_progress()
+        assert window.findChild(QStatusBar) is None
+
+    with create_server(cloud, token, 0) as server, closing(Store.open_existing(cloud)) as other:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            ctx.settings.set("cloud_sync_url", f"http://127.0.0.1:{server.server_port}/sync")
+            ctx.settings.set("cloud_sync_token", token)
+            other.ensure_word("cloud", "cloud", None)
+            settle()  # 构造窗口时安排的首次同步
+            assert ctx.store.get_word_by_lemma("cloud")
+            ctx.store.ensure_word("local", "local", None)
+            page.auto_sync_timer.timeout.emit()
+            assert page.sync_in_progress() and not page.try_auto_sync()
+            settle()
+            assert other.get_word_by_lemma("local")
+
+            other.ensure_word("remote", "remote", None)
+            window.go("import")
+            page.auto_sync_timer.timeout.emit()
+            settle()
+            assert not ctx.store.get_word_by_lemma("remote")
+            window.go("plans")
+            ctx.store.ensure_word("offline", "offline", None)
+            page.auto_sync_timer.timeout.emit()
+            settle()
+            assert page._sync_conflict and not page.try_auto_sync()
+            assert "同步冲突" in window.settings_button.text()
+            assert not ctx.store.get_word_by_lemma("remote") and not other.get_word_by_lemma("offline")
+            window.go("settings")
+            page._start_sync("remote", page._sync_conflict)
+            settle()
+            assert ctx.store.get_word_by_lemma("remote")
+
+            ctx.settings.set("cloud_sync_token", "invalid")
+            page.auto_sync_timer.timeout.emit()
+            settle()
+            assert "同步失败" in page.sync_status.text()
+            assert "同步失败" in window.settings_button.text()
+            ctx.settings.set("cloud_sync_token", token)
+            ctx.store.ensure_word("last", "last", None)
+            window.close()
+            settle()
+            assert other.get_word_by_lemma("last") and not window.isVisible()
+            assert window.settings_button.text() == "设置"
         finally:
             server.shutdown()
             thread.join(timeout=5)

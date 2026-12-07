@@ -97,6 +97,7 @@ class MainWindow(QMainWindow):
         self.current_route: str | None = None
         self.reader_parent = "plans"
         self.import_in_progress = False
+        self._exit_sync_finished = False
         self.ready_material = None
 
         # 总熟词本（mastered）固定全局范围，不接入活动计划筛选。
@@ -507,10 +508,22 @@ class MainWindow(QMainWindow):
             self.tray.showMessage("WordFlow", f"今天有 {data['due_total']} 个单词到了复习时间。", QSystemTrayIcon.Information, 4000)
 
     def closeEvent(self, event) -> None:
-        if (self.pages["settings"].sync_in_progress() or self.pages["plans"].audio_sync_in_progress()
-                or self.pages["import"].cancel_on_close()):
+        settings = self.pages["settings"]
+        if self.pages["plans"].audio_sync_in_progress() or self.pages["import"].cancel_on_close():
             event.ignore()
             return
+        if settings.sync_in_progress():
+            if self.isEnabled():
+                self.setEnabled(False)
+                settings.sync_stopped.connect(self.close, Qt.SingleShotConnection)
+            event.ignore()
+            return
+        if not self._exit_sync_finished and settings.try_auto_sync():
+            self.setEnabled(False)
+            settings.sync_stopped.connect(self._close_after_sync, Qt.SingleShotConnection)
+            event.ignore()
+            return
+        settings.auto_sync_timer.stop()
         try:
             self.ctx.settings.set("window_geometry", bytes(self.saveGeometry().toHex()).decode("ascii"))
         except Exception:
@@ -524,3 +537,7 @@ class MainWindow(QMainWindow):
         except Exception:
             logging.getLogger("wordflow").exception("退出备份失败")
         event.accept()
+
+    def _close_after_sync(self) -> None:
+        self._exit_sync_finished = True
+        self.close()

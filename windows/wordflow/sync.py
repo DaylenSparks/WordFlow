@@ -1,4 +1,4 @@
-"""可跨设备传输的学习快照及有版本保护的手动同步。"""
+"""可跨设备传输的学习快照及有版本保护的同步。"""
 
 from __future__ import annotations
 
@@ -56,6 +56,12 @@ class SyncResult:
     action: str
     local: str
     remote: str
+
+
+@dataclass(frozen=True)
+class PendingDownload:
+    snapshot: Snapshot
+    expected_local: str
 
 
 def _encode(rows: dict) -> bytes:
@@ -278,7 +284,8 @@ def _request(url: str, token: str, *, data: bytes | None = None, revision: str =
         raise SyncError("无法连接同步服务器，请检查网络、地址和 HTTPS 证书。") from exc
 
 
-def sync_progress(store, url: str, token: str, backup_dir: Path, *, choice: str = "", conflict: SyncResult | None = None) -> SyncResult:
+def sync_progress(store, url: str, token: str, backup_dir: Path, *, choice: str = "",
+                  conflict: SyncResult | None = None, defer_download: bool = False) -> SyncResult | PendingDownload:
     url = normalize_endpoint(url)
     if not token or re.fullmatch(r"[\x21-\x7e]+", token) is None:
         raise SyncError("请填写服务器提供的同步密钥。")
@@ -311,6 +318,8 @@ def sync_progress(store, url: str, token: str, backup_dir: Path, *, choice: str 
         store.set_setting("cloud_sync_revision", local.revision)
         return SyncResult("uploaded", local.revision, local.revision)
     if remote.revision != EMPTY_REVISION and (choice == "remote" or (not choice and local.revision in {base, EMPTY_REVISION})):
+        if defer_download:
+            return PendingDownload(remote, local.revision)
         accept_snapshot(store, remote.data, local.revision, backup_dir, remember=True)
         return SyncResult("downloaded", remote.revision, remote.revision)
     return SyncResult("conflict", local.revision, remote.revision)
