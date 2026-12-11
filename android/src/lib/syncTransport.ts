@@ -9,6 +9,7 @@ export interface SshProfile {
   fingerprint: string;
   publicKey: string;
   hasToken: boolean;
+  configured: boolean;
 }
 
 export type SshSettings = Pick<SshProfile, "host" | "port" | "username" | "fingerprint">;

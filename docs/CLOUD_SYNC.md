@@ -40,7 +40,7 @@ ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18766:127.0.0.1:8766 SSH用户�
 
 ## 安卓 App 首次连接
 
-安装新版 APK，打开「设置 → 自托管云同步」，连接方式选「SSH 密钥（手机直连）」。当前个人部署已预填 `root@152.136.236.155:22` 和这台服务器的 ECDSA 主机指纹。App 会在 Android Keystore 中生成本机私钥。复制页面上的**手机公钥**，交给有权限登记设备的管理员。
+安装新版 APK，打开「设置 → 自托管云同步」，连接方式选「SSH 密钥（手机直连）」。打开「连接设置」，填写自己的 SSH 主机、端口、用户名和服务器 ECDSA 主机指纹并保存；App 不再预填个人服务器。升级时已保存的连接会保留；如果此前只使用预填值，需手动填写并保存一次。App 会在 Android Keystore 中生成本机私钥。复制页面上的**手机公钥**，交给有权限登记设备的管理员。
 
 管理员通过自己原有的 SSH 连接登录服务器，运行以下命令，按提示粘贴手机公钥并按回车。脚本为这把密钥添加专用的 SSH 强制命令，权限仅限手机同步。重复登记同一把公钥会提示已登记。
 
@@ -56,7 +56,7 @@ ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18766:127.0.0.1:8766 SSH用户�
 install -D -o root -g root -m 0755 windows/scripts/wordflow-phone-sync /usr/local/libexec/wordflow-phone-sync
 ```
 
-设备命令使用 `/etc/wordflow/sync.env` 内的 `WORDFLOW_SYNC_TOKEN` 访问 `127.0.0.1:8766/sync`。此文件应由管理员保护。手机只需连接已有的 SSH 端口；同步令牌保存在服务器。使用其他服务器时，可在「连接设置」修改主机、用户及端口，并从服务器控制台运行 `ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ecdsa_key.pub` 核对后填入 ECDSA P-256 指纹。
+设备命令使用 `/etc/wordflow/sync.env` 内的 `WORDFLOW_SYNC_TOKEN` 访问 `127.0.0.1:8766/sync`。此文件应由管理员保护。手机只需连接已有的 SSH 端口；同步令牌保存在服务器。可在「连接设置」修改主机、用户名、端口和指纹，并从服务器控制台运行 `ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ecdsa_key.pub` 核对后填入 ECDSA P-256 指纹。
 
 ## 连接手机插件
 

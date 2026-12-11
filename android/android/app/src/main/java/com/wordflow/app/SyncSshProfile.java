@@ -18,8 +18,6 @@ import javax.crypto.spec.GCMParameterSpec;
 import org.json.JSONObject;
 
 final class SyncSshProfile {
-    static final String DEFAULT_HOST = "152.136.236.155";
-    static final String DEFAULT_PIN = "SHA256:Vk5lRxCdFMXaL5RoZQpoWi+tk0VxDSBiusog8+0AtnE";
     private static final String TOKEN_KEY = "wordflow.sync.token.aes";
     private final AtomicFile file;
     private final KeyStore keyStore;
@@ -36,10 +34,10 @@ final class SyncSshProfile {
         } catch (FileNotFoundException e) {
             saved = new JSONObject();
         }
-        host = saved.optString("host", DEFAULT_HOST);
+        host = saved.optString("host", "");
         port = saved.optInt("port", 22);
-        username = saved.optString("username", "root");
-        fingerprint = saved.optString("fingerprint", DEFAULT_HOST.equals(host) && port == 22 ? DEFAULT_PIN : "");
+        username = saved.optString("username", "");
+        fingerprint = saved.optString("fingerprint", "");
         encryptedToken = saved.optString("encryptedToken", "");
     }
 
@@ -48,13 +46,7 @@ final class SyncSshProfile {
         String newUsername = call.getString("username", "").trim();
         String newPin = call.getString("fingerprint", "").trim();
         int newPort = call.getInt("port", 0);
-        if (!newHost.matches("[a-zA-Z0-9:.\\-]{1,253}") || newPort < 1 || newPort > 65535
-            || !newUsername.matches("[a-zA-Z0-9_.-]{1,64}")) {
-            throw new IllegalArgumentException("请检查 SSH 主机、端口和用户名。");
-        }
-        if (!newPin.matches("SHA256:[A-Za-z0-9+/]{43}")) {
-            throw new IllegalArgumentException("请填写服务器 ECDSA P-256 主机公钥的 SHA256 指纹。");
-        }
+        validateConnection(newHost, newPort, newUsername, newPin);
         if (!host.equals(newHost) || port != newPort || !username.equals(newUsername) || !fingerprint.equals(newPin)) {
             encryptedToken = "";
         }
@@ -83,6 +75,32 @@ final class SyncSshProfile {
         } catch (Exception e) {
             file.failWrite(output);
             throw e;
+        }
+    }
+
+    boolean isConfigured() {
+        try {
+            requireConfigured();
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    void requireConfigured() {
+        if (host.isEmpty() || username.isEmpty() || fingerprint.isEmpty()) {
+            throw new IllegalArgumentException("请先填写并保存 SSH 连接设置。");
+        }
+        validateConnection(host, port, username, fingerprint);
+    }
+
+    private static void validateConnection(String host, int port, String username, String fingerprint) {
+        if (!host.matches("[a-zA-Z0-9:.\\-]{1,253}") || port < 1 || port > 65535
+            || !username.matches("[a-zA-Z0-9_.-]{1,64}")) {
+            throw new IllegalArgumentException("请检查 SSH 主机、端口和用户名。");
+        }
+        if (!fingerprint.matches("SHA256:[A-Za-z0-9+/]{43}")) {
+            throw new IllegalArgumentException("请填写服务器 ECDSA P-256 主机公钥的 SHA256 指纹。");
         }
     }
 

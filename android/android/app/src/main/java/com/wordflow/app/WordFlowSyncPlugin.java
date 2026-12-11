@@ -72,6 +72,7 @@ public class WordFlowSyncPlugin extends Plugin {
             result.put("fingerprint", profile.fingerprint);
             result.put("publicKey", new DeviceSshIdentity(keys).authorizedKey());
             result.put("hasToken", profile.hasToken());
+            result.put("configured", profile.isConfigured());
             return result;
         });
     }
@@ -110,6 +111,7 @@ public class WordFlowSyncPlugin extends Plugin {
     private JSObject sshRequest(String path, String method, JSObject headers, String body) throws Exception {
         KeyStore keys = keyStore();
         SyncSshProfile profile = new SyncSshProfile(getContext(), keys);
+        profile.requireConfigured();
         PinnedHost hostKey = new PinnedHost(profile.fingerprint);
         JSch client = new JSch();
         client.setHostKeyRepository(hostKey);

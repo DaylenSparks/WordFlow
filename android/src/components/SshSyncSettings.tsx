@@ -16,7 +16,7 @@ export function SshSyncSettings({ busy, onReady }: { busy: boolean; onReady: (re
     return () => { active = false; };
   }, []);
 
-  useEffect(() => { onReady(Boolean(profile) && !editing && !saving); }, [profile, editing, saving, onReady]);
+  useEffect(() => { onReady(profile?.configured === true && !editing && !saving); }, [profile, editing, saving, onReady]);
 
   async function save() {
     if (!profile) return;
@@ -52,7 +52,9 @@ export function SshSyncSettings({ busy, onReady }: { busy: boolean; onReady: (re
   return <div className="field-group">
     {profile && <>
       <div className="card-header">
-        <strong>SSH · {profile.username}@{profile.host}:{profile.port}</strong>
+        <strong>{profile.configured && !editing
+          ? `SSH · ${profile.username}@${profile.host}:${profile.port}`
+          : "SSH 连接设置"}</strong>
         {!editing && <button type="button" className="btn btn-sm" disabled={busy}
           onClick={() => { setEditing(true); setMessage(""); }}>连接设置</button>}
       </div>
@@ -79,6 +81,7 @@ export function SshSyncSettings({ busy, onReady }: { busy: boolean; onReady: (re
           }}>取消</button>
         </div>
       </fieldset>}
+      {!profile.configured && !editing && <p className="hint">请先填写并保存 SSH 连接设置。</p>}
       <p className="hint">首次使用时，复制本机公钥交给服务器管理员。登记完成后即可同步；更换手机或卸载重装后需要重新登记。</p>
       <details><summary>查看本机公钥</summary>
         <textarea className="input" rows={4} readOnly value={profile.publicKey} aria-label="本机 SSH 公钥" />
